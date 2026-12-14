@@ -2,6 +2,7 @@
    Datos: IndexedDB en el propio teléfono. Lector: barcode-detector (ZXing-C++ WASM, MIT).
    QR de etiquetas: qrcode-generator (MIT). */
 'use strict';
+const VERSION_APP = '14-dic-2026 · escáner rápido';
 
 // ---------- Base de datos ----------
 const DB_NOMBRE = 'mi-bodega';
@@ -1214,6 +1215,14 @@ function eventos() {
     'exportar-ventas': exportarVentas,
     'exportar-fiado': exportarFiado,
     'instalar': instalar,
+    'actualizar-app': async () => {
+      avisar('Buscando actualización…');
+      const r = await navigator.serviceWorker?.getRegistration();
+      await r?.update();
+      for (const k of await caches.keys()) await caches.delete(k);
+      sessionStorage.setItem('recargada', '1');
+      location.reload();
+    },
     'no-instalar': () => { localStorage.setItem('noInstalar', '1'); $('#instalar').hidden = true; },
   };
   document.addEventListener('click', async (e) => {
@@ -1337,6 +1346,12 @@ function eventos() {
   prepararInstalacion();
   pintarCarrito();
   navigator.storage?.persist?.();
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    // Cuando llega una versión nueva, la app se recarga sola una vez.
+    const habiaControl = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (habiaControl && !sessionStorage.getItem('recargada')) { sessionStorage.setItem('recargada', '1'); location.reload(); } });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
+  }
+  $('#version-app').textContent = VERSION_APP;
   window.__bodega = { obtenerTodos, obtener, guardarProducto, registrarVenta, alLeer, deudas, digitoControlOk, precioSugerido, estado: () => ({ lector: lector?.tipo, tiempos: [...tiempos], carrito: carrito.map((i) => [i.nombre, i.cant]), recepcion: { ...recepcion } }) }; // para pruebas
 })();
