@@ -512,6 +512,8 @@ function eventos() {
       'cobrar': cobrar,
       'vaciar-carrito': () => { if (confirm('¿Cancelar esta venta?')) { carrito = []; pintarCarrito(); } },
       'respaldo': respaldo,
+      'instalar': instalar,
+      'no-instalar': () => { localStorage.setItem('noInstalar', '1'); $('#instalar').hidden = true; },
       'exportar-productos': exportarProductos,
       'exportar-ventas': exportarVentas,
     };
@@ -570,10 +572,39 @@ function eventos() {
   addEventListener('online', red); addEventListener('offline', red); red();
 }
 
+// ---------- Instalar en la pantalla de inicio ----------
+let avisoInstalar = null;
+function prepararInstalacion() {
+  const instalada = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  if (instalada || localStorage.getItem('noInstalar')) return;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  if (ios) {
+    $('#instalar-texto').textContent = 'Toca el botón Compartir (el cuadrito con la flecha ⬆) y luego «Agregar a inicio».';
+    $('#boton-instalar').hidden = true;
+    $('#instalar').hidden = false;
+  }
+  // Android/Chrome: el navegador avisa cuando se puede instalar con un toque.
+  addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    avisoInstalar = e;
+    $('#boton-instalar').hidden = false;
+    $('#instalar').hidden = false;
+  });
+  addEventListener('appinstalled', () => { $('#instalar').hidden = true; avisar('¡Listo! Ya está en tu pantalla de inicio.'); });
+}
+async function instalar() {
+  if (!avisoInstalar) return;
+  avisoInstalar.prompt();
+  await avisoInstalar.userChoice;
+  avisoInstalar = null;
+  $('#instalar').hidden = true;
+}
+
 // ---------- Inicio ----------
 (async function iniciar() {
   db = await abrirDB();
   eventos();
+  prepararInstalacion();
   pintarCarrito();
   navigator.storage?.persist?.();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});

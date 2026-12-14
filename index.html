@@ -20,6 +20,13 @@
   <main>
     <!-- VENDER -->
     <section id="vista-vender" class="vista activa" aria-labelledby="titulo">
+      <div id="instalar" class="instalar" hidden>
+        <p><b>Ponla en tu pantalla de inicio</b><br><span id="instalar-texto">Así la abres como cualquier app, sin buscar el enlace.</span></p>
+        <div class="fila">
+          <button class="boton" data-accion="no-instalar">Ahora no</button>
+          <button class="boton primario" data-accion="instalar" id="boton-instalar">Instalar</button>
+        </div>
+      </div>
       <button class="boton grande primario" data-accion="escanear-venta">
         <span aria-hidden="true">▦</span> Escanear productos
       </button>
