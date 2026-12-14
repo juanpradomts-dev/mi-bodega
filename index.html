@@ -52,6 +52,7 @@
         <button class="boton primario" data-accion="escanear-producto"><span aria-hidden="true">▦</span> Escanear</button>
         <button class="boton" data-accion="nuevo-sin-codigo">+ Sin código</button>
       </div>
+      <button class="boton" data-accion="escanear-mercaderia"><span aria-hidden="true">📥</span> Llegó mercadería: escanear todo</button>
       <label for="buscar-producto" class="sr">Buscar producto</label>
       <input id="buscar-producto" type="search" placeholder="Buscar producto" autocomplete="off">
       <div class="filtros" role="radiogroup" aria-label="Filtrar">
@@ -139,10 +140,12 @@
       <label class="interruptor"><input type="checkbox" id="letra-grande"> Letra más grande</label>
       <label class="interruptor"><input type="checkbox" id="sonido" checked> Pitido al escanear</label>
       <label>Nombre de la bodega (sale en las etiquetas y mensajes)<input id="nombre-bodega" maxlength="40" placeholder="Bodega…"></label>
+      <label>Cuánto le ganas a cada producto (%) para sugerir el precio<input id="margen" inputmode="decimal" maxlength="3" placeholder="Automático según la categoría (15–30 %)"></label>
       <h2>Ayuda</h2>
       <ul class="ayuda">
         <li><b>Vender:</b> escanea cada producto, toca «Cobrar», elige cómo pagó (efectivo, Yape, Plin o fiado) y guarda. Si es efectivo, te dice el vuelto.</li>
-        <li><b>Llegó mercadería:</b> en «Productos», escanea el producto y toca «Llegó mercadería».</li>
+        <li><b>Llegó mercadería:</b> en «Productos» → «Llegó mercadería: escanear todo». Pasa cada producto por la cámara: cada pasada suma 1. Si un producto es nuevo, la app te pide sus datos sin cerrar la cámara.</li>
+        <li><b>Escanear rápido:</b> pon el código dentro del recuadro, a un palmo del celular. Si está oscuro, usa la linterna 🔦; si el código es chiquito, toca «2×». Toca la imagen para volver a enfocar.</li>
         <li><b>Producto nuevo:</b> al escanear un código que no existe, la app pide nombre y precio.</li>
         <li><b>Sin código (pan, huevos, granel):</b> «Productos» → «+ Sin código». Puedes imprimirle una etiqueta QR para escanearlo después. Si se vende por kilo, márcalo «por kilo».</li>
         <li><b>Fiado:</b> al cobrar elige «Fiado» y el cliente. Cuando te pague, entra a «Fiado», toca su nombre y «Registrar pago».</li>
@@ -162,11 +165,16 @@
   </nav>
 
   <!-- ESCÁNER -->
-  <dialog id="escaner" class="escaner" aria-label="Escáner">
+  <dialog id="escaner" class="escaner" aria-labelledby="escaner-titulo">
     <div class="camara">
       <video id="video" playsinline muted></video>
-      <div class="mira" aria-hidden="true"></div>
-      <button type="button" id="linterna" class="linterna" data-accion="linterna" hidden aria-label="Prender linterna">🔦</button>
+      <div class="mira" aria-hidden="true"><span class="laser"></span></div>
+      <p id="escaner-titulo" class="escaner-titulo">Vender</p>
+      <div class="controles-camara">
+        <button type="button" id="zoom" class="boton-camara" data-accion="zoom" hidden aria-label="Cambiar zoom">2×</button>
+        <button type="button" id="linterna" class="boton-camara" data-accion="linterna" hidden aria-label="Prender linterna">🔦</button>
+      </div>
+      <p id="flash" class="flash" role="status" aria-live="assertive"></p>
       <p id="escaner-msg" class="escaner-msg">Apunta al código de barras</p>
     </div>
     <ul id="escaneados" class="escaneados" aria-live="polite"></ul>
@@ -181,13 +189,17 @@
   <!-- FORMULARIO DE PRODUCTO -->
   <dialog id="ficha" class="hoja" aria-labelledby="ficha-titulo">
     <form id="form-producto" method="dialog">
-      <h2 id="ficha-titulo">Producto nuevo</h2>
-      <p id="ficha-codigo" class="pequeno"></p>
+      <div class="ficha-cabeza">
+        <img id="ficha-foto" alt="" hidden>
+        <div><h2 id="ficha-titulo">Producto nuevo</h2><p id="ficha-codigo" class="pequeno"></p></div>
+      </div>
+      <p id="ficha-fuente" class="fuente" aria-live="polite"></p>
       <label>Nombre<input name="nombre" required maxlength="80" autocomplete="off"></label>
       <div class="fila">
-        <label>Precio de venta (S/)<input name="precio" inputmode="decimal" required pattern="[0-9]+([.,][0-9]{1,2})?"></label>
         <label>Me costó (S/)<input name="costo" inputmode="decimal" pattern="[0-9]+([.,][0-9]{1,2})?" placeholder="opcional"></label>
+        <label>Precio de venta (S/)<input name="precio" inputmode="decimal" required pattern="[0-9]+([.,][0-9]{1,2})?"></label>
       </div>
+      <p id="ficha-precio-nota" class="pequeno" aria-live="polite"></p>
       <fieldset class="segmento">
         <legend>Se vende</legend>
         <label><input type="radio" name="unidad" value="u" checked> Por unidad</label>
@@ -206,8 +218,9 @@
       <datalist id="proveedores"></datalist>
       <div class="fila">
         <button type="button" class="boton" data-accion="cerrar-ficha">Cancelar</button>
-        <button type="submit" class="boton primario">Guardar</button>
+        <button type="submit" class="boton" id="guardar-normal">Guardar</button>
       </div>
+      <button type="button" class="boton primario" data-accion="guardar-seguir" id="guardar-seguir" hidden>Guardar y escanear otro</button>
       <button type="button" class="boton peligro" data-accion="borrar-producto" hidden>Borrar producto</button>
     </form>
   </dialog>

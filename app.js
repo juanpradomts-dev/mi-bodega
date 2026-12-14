@@ -171,37 +171,112 @@ function refrescar() {
 }
 
 // ---------- Escáner ----------
-const FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'];
-let detector, stream, bucle, modoEscaner, ultimo = { codigo: '', t: 0 }, linternaOn = false;
+// Velocidad: usa el lector nativo del celular si existe (Android/Chrome: muy rápido); si no, ZXing en un worker.
+// Precisión: lee solo el recuadro de la mira, valida el dígito de control de EAN/UPC y pide dos lecturas iguales seguidas en códigos de barras.
+const FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'qr_code'];
+let stream, corriendo = false, modoEscaner, linternaOn = false, zoomActual = 1;
+let lector = null;              // { tipo: 'nativo' | 'worker' | 'principal', detectar(canvas) }
+let lienzo, ctxLienzo;
+let ultimoVisto = { codigo: '', t: 0 }, aceptado = { codigo: '', t: 0 }, candidato = { codigo: '', n: 0, t: 0 };
+let recepcion = {};             // modo mercadería: { codigo: cantidad escaneada en esta tanda }
+const tiempos = [];             // ms por lectura (para el diagnóstico)
 
-function crearDetector() {
-  if (detector) return detector;
+function digitoControlOk(c) {
+  if (!/^\d+$/.test(c) || ![8, 12, 13].includes(c.length)) return true; // solo validamos EAN-8, UPC-A y EAN-13
+  const d = c.padStart(13, '0').split('').map(Number);
+  const suma = d.slice(0, 12).reduce((s, x, i) => s + x * (i % 2 ? 3 : 1), 0);
+  return (10 - (suma % 10)) % 10 === d[12];
+}
+
+async function prepararLector() {
+  if (lector) return lector;
+  // 1) Lector nativo con EAN-13
+  try {
+    if ('BarcodeDetector' in window && !window.BarcodeDetector.__ponyfill) {
+      const soportados = await window.BarcodeDetector.getSupportedFormats();
+      if (soportados.includes('ean_13')) {
+        const nativo = new window.BarcodeDetector({ formats: FORMATOS.filter((f) => soportados.includes(f)) });
+        lector = { tipo: 'nativo', detectar: async (canvas) => (await nativo.detect(canvas)).map((x) => ({ valor: x.rawValue, formato: x.format })) };
+        return lector;
+      }
+    }
+  } catch { /* sigue con ZXing */ }
+  // 2) ZXing en un worker (no traba la pantalla)
+  try {
+    const w = new Worker('lector-worker.js');
+    let sec = 0;
+    const pendientes = new Map();
+    w.onmessage = (e) => { const p = pendientes.get(e.data.id); if (p) { pendientes.delete(e.data.id); e.data.error ? p.mal(e.data.error) : p.ok(e.data.codigos); } };
+    const detectar = (canvas) => new Promise((ok, mal) => {
+      const id = ++sec;
+      const imagen = ctxLienzo.getImageData(0, 0, canvas.width, canvas.height);
+      pendientes.set(id, { ok, mal });
+      w.postMessage({ id, imagen, formatos: FORMATOS }, [imagen.data.buffer]);
+    });
+    // Prueba rápida: si el worker no arranca en 4 s, usamos el hilo principal.
+    const prueba = document.createElement('canvas'); prueba.width = prueba.height = 8;
+    lienzo ||= document.createElement('canvas'); ctxLienzo ||= lienzo.getContext('2d', { willReadFrequently: true });
+    lienzo.width = lienzo.height = 8;
+    await Promise.race([detectar(lienzo), new Promise((_, mal) => setTimeout(() => mal('lento'), 4000))]);
+    lector = { tipo: 'worker', detectar };
+    return lector;
+  } catch { /* sigue en el hilo principal */ }
+  // 3) ZXing en el hilo principal
   const api = window.BarcodeDetectionAPI;
-  // El .wasm se sirve desde la propia app para que funcione sin internet.
   api.prepareZXingModule({
     overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? new URL('vendor/' + path, location.href).href : prefix + path) },
   });
-  detector = new api.BarcodeDetector({ formats: FORMATOS });
-  return detector;
+  const det = new api.BarcodeDetector({ formats: FORMATOS });
+  lector = { tipo: 'principal', detectar: async (canvas) => (await det.detect(canvas)).map((x) => ({ valor: x.rawValue, formato: x.format })) };
+  return lector;
+}
+
+// Recorta del video exactamente lo que se ve dentro de la mira (el video se muestra con object-fit: cover).
+function recortarMira() {
+  const v = $('#video'), m = $('.mira');
+  const rv = v.getBoundingClientRect(), rm = m.getBoundingClientRect();
+  const escala = Math.max(rv.width / v.videoWidth, rv.height / v.videoHeight);
+  const offX = (rv.width - v.videoWidth * escala) / 2, offY = (rv.height - v.videoHeight * escala) / 2;
+  let sx = (rm.left - rv.left - offX) / escala, sy = (rm.top - rv.top - offY) / escala;
+  let sw = rm.width / escala, sh = rm.height / escala;
+  // margen extra del 15 % para no cortar códigos al borde
+  sx -= sw * 0.15; sy -= sh * 0.15; sw *= 1.3; sh *= 1.3;
+  sx = Math.max(0, sx); sy = Math.max(0, sy);
+  sw = Math.min(v.videoWidth - sx, sw); sh = Math.min(v.videoHeight - sy, sh);
+  // Sin achicar salvo que el recorte sea enorme: al reducir, las barras finas se mezclan y el código no se lee.
+  // Si hay que reducir, se hace a la mitad exacta para no deformar las barras.
+  const k = sw > 1400 ? 0.5 : 1;
+  lienzo.width = Math.round(sw * k); lienzo.height = Math.round(sh * k);
+  ctxLienzo.drawImage(v, sx, sy, sw, sh, 0, 0, lienzo.width, lienzo.height);
+  return lienzo;
 }
 
 async function abrirEscaner(modo) {
   modoEscaner = modo;
+  recepcion = {};
+  candidato = { codigo: '', n: 0, t: 0 };
   $('#escaneados').innerHTML = '';
-  $('#escaner-msg').textContent = 'Apunta al código de barras';
+  $('#escaner-msg').textContent = { venta: 'Pasa los productos por el recuadro', mercaderia: 'Pasa cada producto que llegó', producto: 'Apunta al código de barras' }[modo];
+  $('#escaner-titulo').textContent = { venta: 'Vender', mercaderia: 'Llegó mercadería', producto: 'Buscar o registrar' }[modo];
   $('#linterna').hidden = true;
+  $('#zoom').hidden = true;
   $('#escaner').showModal();
+  lienzo ||= document.createElement('canvas');
+  ctxLienzo ||= lienzo.getContext('2d', { willReadFrequently: true });
   try {
-    crearDetector();
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
-    });
+    const [s] = await Promise.all([
+      navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false,
+      }),
+      prepararLector(),
+    ]);
+    stream = s;
     const v = $('#video');
     v.srcObject = stream;
     await v.play();
-    const pista = stream.getVideoTracks()[0];
-    if (pista?.getCapabilities?.().torch) $('#linterna').hidden = false;
-    leer();
+    await ajustarCamara();
+    corriendo = true;
+    bucleLectura();
   } catch (e) {
     console.warn(e);
     $('#escaner-msg').textContent = location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname)
@@ -210,64 +285,184 @@ async function abrirEscaner(modo) {
   }
 }
 
+// Enfoque continuo y un poco de zoom: el código llena más el cuadro y se lee antes.
+async function ajustarCamara() {
+  const pista = stream?.getVideoTracks()[0];
+  const cap = pista?.getCapabilities?.() || {};
+  const avanzado = [];
+  if (cap.focusMode?.includes('continuous')) avanzado.push({ focusMode: 'continuous' });
+  if (cap.exposureMode?.includes('continuous')) avanzado.push({ exposureMode: 'continuous' });
+  if (cap.zoom) {
+    zoomActual = Math.min(cap.zoom.max, Math.max(cap.zoom.min, ajustes().zoom ?? 1.5));
+    avanzado.push({ zoom: zoomActual });
+    $('#zoom').hidden = false;
+    $('#zoom').textContent = zoomActual > 1.2 ? '1×' : '2×';
+  }
+  if (avanzado.length) try { await pista.applyConstraints({ advanced: avanzado }); } catch { /* el celular no lo permite */ }
+  if (cap.torch) $('#linterna').hidden = false;
+}
+
+async function cambiarZoom() {
+  const pista = stream?.getVideoTracks()[0];
+  const cap = pista?.getCapabilities?.() || {};
+  if (!cap.zoom) return;
+  zoomActual = zoomActual > 1.2 ? Math.max(cap.zoom.min, 1) : Math.min(cap.zoom.max, 2);
+  guardarAjuste('zoom', zoomActual);
+  try { await pista.applyConstraints({ advanced: [{ zoom: zoomActual }] }); } catch { /* nada */ }
+  $('#zoom').textContent = zoomActual > 1.2 ? '1×' : '2×';
+}
+
+async function enfocar() {
+  const pista = stream?.getVideoTracks()[0];
+  const modos = pista?.getCapabilities?.().focusMode || [];
+  if (!modos.includes('single-shot')) return;
+  try {
+    await pista.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+    setTimeout(() => pista.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {}), 1200);
+  } catch { /* nada */ }
+}
+
 async function alternarLinterna() {
   const pista = stream?.getVideoTracks()[0];
   if (!pista) return;
   linternaOn = !linternaOn;
   try { await pista.applyConstraints({ advanced: [{ torch: linternaOn }] }); } catch { linternaOn = false; }
   $('#linterna').setAttribute('aria-label', linternaOn ? 'Apagar linterna' : 'Prender linterna');
+  $('#linterna').classList.toggle('on', linternaOn);
 }
 
-function leer() {
+// Lee cuadro tras cuadro, sin esperas fijas: en cuanto termina una lectura, empieza la siguiente.
+function bucleLectura() {
   const v = $('#video');
-  bucle = setTimeout(async () => {
-    if (!stream) return;
-    try {
-      if (v.readyState >= 2) {
-        const r = await detector.detect(v);
-        if (r.length) await alLeer(r[0].rawValue.trim());
-      }
-    } catch (e) { console.warn(e); }
-    leer();
-  }, 160);
+  // Espera el próximo cuadro de la cámara; si el celular no avisa en 120 ms, lee igual.
+  const siguiente = () => {
+    if (!corriendo) return;
+    let hecho = false;
+    const ir = () => { if (!hecho) { hecho = true; paso(); } };
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(ir); else requestAnimationFrame(ir);
+    setTimeout(ir, 120);
+  };
+  const paso = async () => {
+    if (!corriendo) return;
+    if (v.readyState >= 2 && !$('#escaner').classList.contains('pausa')) {
+      const t0 = performance.now();
+      try {
+        const r = await lector.detectar(recortarMira());
+        tiempos.push(performance.now() - t0); if (tiempos.length > 50) tiempos.shift();
+        await procesarLecturas(r);
+      } catch (e) { console.warn(e); }
+    }
+    siguiente();
+  };
+  siguiente();
+}
+
+async function procesarLecturas(r) {
+  const ahora = Date.now();
+  const validos = r.filter((x) => x.valor && digitoControlOk(x.valor.trim()));
+  if (!validos.length) {
+    // El código salió del recuadro: la próxima vez que entre, cuenta como otra unidad.
+    if (ultimoVisto.codigo && ahora - ultimoVisto.t > 450) { ultimoVisto = { codigo: '', t: 0 }; aceptado = { codigo: '', t: 0 }; }
+    return;
+  }
+  const { valor, formato } = validos[0];
+  const codigo = valor.trim();
+  ultimoVisto = { codigo, t: ahora };
+  // Códigos de barras: dos lecturas iguales seguidas (evita números mal leídos). QR ya trae corrección de errores.
+  if (formato !== 'qr_code') {
+    if (candidato.codigo === codigo && ahora - candidato.t < 700) candidato.n++;
+    else candidato = { codigo, n: 1, t: ahora };
+    candidato.t = ahora;
+    if (candidato.n < 2) return;
+  }
+  // El mismo producto cuenta otra vez solo si salió del recuadro (o pasaron 2,5 s).
+  if (codigo === aceptado.codigo && ahora - aceptado.t < 2500) { aceptado.t = ahora; return; }
+  aceptado = { codigo, t: ahora };
+  await alLeer(codigo);
 }
 
 function cerrarEscaner() {
-  clearTimeout(bucle);
+  corriendo = false;
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   linternaOn = false;
+  $('#linterna').classList.remove('on');
+  $('#escaner').classList.remove('pausa');
   if ($('#escaner').open) $('#escaner').close();
+  if (modoEscaner === 'mercaderia' && Object.keys(recepcion).length) {
+    const n = Object.values(recepcion).reduce((a, b) => a + b, 0);
+    avisar(`Mercadería guardada: ${redondear3(n)} unidades de ${Object.keys(recepcion).length} productos`);
+  }
+  refrescar();
+}
+
+// Pausa el escáner mientras se registra un producto nuevo y lo retoma al guardar.
+function pausarEscaner(p) { $('#escaner').classList.toggle('pausa', p); }
+
+function mostrarFlash(texto, ok = true) {
+  const f = $('#flash');
+  f.textContent = texto;
+  f.className = 'flash ver' + (ok ? '' : ' mal');
+  clearTimeout(mostrarFlash.t);
+  mostrarFlash.t = setTimeout(() => (f.className = 'flash'), 1100);
 }
 
 async function alLeer(codigo) {
   if (!codigo) return;
-  const ahora = Date.now();
-  if (codigo === ultimo.codigo && ahora - ultimo.t < 1800) return; // evita contar dos veces el mismo
-  ultimo = { codigo, t: ahora };
   const mira = $('.mira');
-  mira.classList.add('ok'); setTimeout(() => mira.classList.remove('ok'), 400);
-
+  mira.classList.add('ok'); setTimeout(() => mira.classList.remove('ok'), 350);
   const prod = await obtener('productos', codigo);
-  if (modoEscaner === 'venta') {
-    if (!prod) {
-      pitido(false);
-      cerrarEscaner();
-      avisar('Ese producto no está registrado. Regístralo ahora.');
-      abrirFormulario({ codigo }, { luegoAlCarrito: true });
-      return;
-    }
-    pitido();
-    agregarAlCarrito(prod);
-    const li = document.createElement('li');
-    li.innerHTML = `<span>${esc(prod.nombre)}</span><b>${soles(prod.precio)}${prod.unidad === 'kg' ? '/kg' : ''}</b>`;
-    $('#escaneados').prepend(li);
-    $('#escaner-msg').textContent = `${carrito.length} producto${carrito.length === 1 ? '' : 's'} · ${soles(totalCarrito())}`;
-  } else {
-    pitido(!!prod);
-    cerrarEscaner();
-    prod ? abrirDetalle(prod) : abrirFormulario({ codigo });
+
+  if (!prod) {
+    pitido(false);
+    if (modoEscaner === 'producto') { cerrarEscaner(); abrirFormulario({ codigo }); return; }
+    // venta o mercadería: registrar sin salir del escáner
+    pausarEscaner(true);
+    mostrarFlash('Producto nuevo', false);
+    abrirFormulario({ codigo }, { desdeEscaner: true, luegoAlCarrito: modoEscaner === 'venta', stockInicial: modoEscaner === 'mercaderia' ? 1 : 0 });
+    return;
   }
+
+  pitido();
+  if (modoEscaner === 'venta') {
+    agregarAlCarrito(prod);
+    mostrarFlash(`${prod.nombre} · ${soles(prod.precio)}`);
+    pintarEscaneados();
+    $('#escaner-msg').textContent = `${carrito.length} producto${carrito.length === 1 ? '' : 's'} · Total ${soles(totalCarrito())}`;
+  } else if (modoEscaner === 'mercaderia') {
+    const paso = prod.unidad === 'kg' ? 1 : 1;
+    prod.stock = redondear3((prod.stock || 0) + paso);
+    await guardarProducto(prod, { tipo: 'entrada', cantidad: paso, precio: prod.precio, costo: prod.costo });
+    recepcion[codigo] = redondear3((recepcion[codigo] || 0) + paso);
+    mostrarFlash(`+1 ${prod.nombre} (hay ${cantTxt(prod.stock, prod.unidad)})`);
+    pintarEscaneados();
+  } else {
+    cerrarEscaner();
+    abrirDetalle(prod);
+  }
+}
+
+async function pintarEscaneados() {
+  if (modoEscaner === 'venta') {
+    $('#escaneados').innerHTML = carrito.map((i) => `<li><span>${esc(i.nombre)}</span><b>${cantTxt(i.cant, i.unidad)} · ${soles(i.precio * i.cant)}</b></li>`).join('');
+  } else if (modoEscaner === 'mercaderia') {
+    const ps = await Promise.all(Object.keys(recepcion).map((c) => obtener('productos', c)));
+    $('#escaneados').innerHTML = ps.filter(Boolean).reverse().map((p) => `
+      <li><span>${esc(p.nombre)}</span><b>+${cantTxt(recepcion[p.codigo], p.unidad)}</b>
+      <button class="mini claro" data-deshacer="${esc(p.codigo)}" aria-label="Quitar uno de ${esc(p.nombre)}">−1</button></li>`).join('');
+    const total = Object.values(recepcion).reduce((a, b) => a + b, 0);
+    $('#escaner-msg').textContent = `${redondear3(total)} unidades de ${Object.keys(recepcion).length} productos`;
+  }
+}
+
+async function deshacerRecepcion(codigo) {
+  const p = await obtener('productos', codigo);
+  if (!p || !recepcion[codigo]) return;
+  p.stock = redondear3(p.stock - 1);
+  await guardarProducto(p, { tipo: 'ajuste', cantidad: -1, precio: p.precio, costo: p.costo });
+  recepcion[codigo] = redondear3(recepcion[codigo] - 1);
+  if (recepcion[codigo] <= 0) delete recepcion[codigo];
+  pintarEscaneados();
 }
 
 // ---------- Carrito ----------
@@ -388,67 +583,132 @@ async function pintarProductos() {
     const v = d === null ? '' : d < 0 ? ' · <span class="rojo">vencido</span>' : d <= 7 ? ` · <span class="rojo">vence en ${d} d</span>` : '';
     return `
     <li class="producto" data-codigo="${esc(p.codigo)}" tabindex="0" role="button">
+      ${p.imagen ? `<img class="miniatura" src="${esc(p.imagen)}" alt="" loading="lazy">` : ''}
       <div class="nombre"><b>${esc(p.nombre)}</b><small>${soles(p.precio)}${p.unidad === 'kg' ? '/kg' : ''}${p.categoria ? ' · ' + esc(p.categoria) : ''}${v}</small></div>
       <span class="stock ${nivel(p)}" aria-label="Quedan ${cantTxt(p.stock, p.unidad)}">${cantTxt(p.stock, p.unidad)}</span>
     </li>`;
   }).join('');
 }
 
-let fichaActual = null, fichaOpciones = {};
+let fichaActual = null, fichaOpciones = {}, precioTocado = false;
 
 async function abrirFormulario(prod, opciones = {}) {
   fichaActual = prod;
   fichaOpciones = opciones;
+  precioTocado = false;
   const f = $('#form-producto');
   const existe = !!prod.nombre;
   $('#ficha-titulo').textContent = existe ? 'Editar producto' : 'Producto nuevo';
   $('#ficha-codigo').textContent = prod.codigo.startsWith('BOD-') ? 'Sin código de barras (puedes imprimirle una etiqueta QR)' : 'Código: ' + prod.codigo;
+  $('#ficha-fuente').textContent = '';
   f.nombre.value = prod.nombre || '';
   f.precio.value = prod.precio ?? '';
   f.costo.value = prod.costo || '';
-  f.stock.value = prod.stock ?? 0;
+  f.stock.value = prod.stock ?? opciones.stockInicial ?? 0;
   f.minimo.value = prod.minimo ?? 3;
   f.categoria.value = prod.categoria || '';
-  f.proveedor.value = prod.proveedor || '';
+  f.proveedor.value = prod.proveedor || ajustes().ultimoProveedor || '';
   f.vence.value = prod.vence || '';
   f.querySelector(`input[name=unidad][value="${prod.unidad === 'kg' ? 'kg' : 'u'}"]`).checked = true;
   f.querySelector('[data-accion=borrar-producto]').hidden = !existe;
+  $('#guardar-seguir').hidden = !opciones.desdeEscaner;
+  $('#guardar-normal').textContent = opciones.desdeEscaner ? 'Guardar y cerrar' : 'Guardar';
+  pintarFotoFicha(prod.imagen);
   const ps = await obtenerTodos('productos');
   const unicos = (arr) => arr.filter((c, i, a) => c && a.indexOf(c) === i);
-  $('#categorias').innerHTML = unicos(['Abarrotes', 'Bebidas', 'Lácteos', 'Golosinas', 'Limpieza', 'Aseo personal', 'Panadería', 'Verduras', ...ps.map((p) => p.categoria)])
+  $('#categorias').innerHTML = unicos([...Object.keys(MARGEN_CATEGORIA), ...ps.map((p) => p.categoria)])
     .map((c) => `<option value="${esc(c)}">`).join('');
   $('#proveedores').innerHTML = unicos(ps.map((p) => p.proveedor)).map((c) => `<option value="${esc(c)}">`).join('');
   $('#ficha').showModal();
-  if (!existe && !prod.codigo.startsWith('BOD-')) sugerirNombre(prod.codigo);
+  if (!existe && !prod.codigo.startsWith('BOD-')) autocompletar(prod.codigo);
   else f.nombre.focus();
 }
 
-// Busca el nombre en Open Food Facts (base abierta). Si no hay internet o no está, se escribe a mano.
-async function sugerirNombre(codigo) {
-  const f = $('#form-producto');
-  if (!navigator.onLine || !/^\d{8,14}$/.test(codigo)) return f.nombre.focus();
-  f.nombre.placeholder = 'Buscando nombre…';
-  try {
-    const ctl = new AbortController();
-    setTimeout(() => ctl.abort(), 4000);
-    const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${codigo}.json?fields=product_name_es,product_name,brands`, { signal: ctl.signal });
-    const j = await r.json();
-    const p = j.product;
-    if (j.status === 1 && p && !f.nombre.value) {
-      const base = (p.product_name_es || p.product_name || '').trim();
-      const marca = (p.brands || '').split(',')[0].trim();
-      const yaTieneMarca = marca && sinTildes(base).includes(sinTildes(marca.split(' ')[0]));
-      const nombre = yaTieneMarca || !marca ? base : [base, marca].filter(Boolean).join(' — ');
-      if (nombre) { f.nombre.value = nombre.slice(0, 80); avisar('Nombre sugerido. Corrígelo si hace falta.'); }
-    }
-  } catch { /* sin conexión o no encontrado */ }
-  f.nombre.placeholder = '';
-  f.precio.focus();
+function pintarFotoFicha(url) {
+  const img = $('#ficha-foto');
+  img.hidden = !url;
+  if (url) img.src = url;
 }
 
-async function guardarFormulario(e) {
-  e.preventDefault();
-  const f = e.target;
+// Margen típico de bodega por categoría (se puede cambiar en «Más»). Precio sugerido = costo × (1 + margen), redondeado a 10 céntimos hacia arriba.
+const MARGEN_CATEGORIA = { Abarrotes: 15, Bebidas: 25, Lácteos: 15, Golosinas: 30, Limpieza: 20, 'Aseo personal': 20, Panadería: 20, Verduras: 25, Licores: 20, Otros: 20 };
+function margenDe(categoria) {
+  // Si la dueña fijó su propio porcentaje en «Más», manda ese; si no, el típico de la categoría.
+  return ajustes().margen ?? MARGEN_CATEGORIA[categoria] ?? 20;
+}
+const precioSugerido = (costo, categoria) => Math.ceil(redondear(costo * (1 + margenDe(categoria) / 100)) * 10 - 1e-9) / 10;
+
+function sugerirPrecio() {
+  const f = $('#form-producto');
+  const costo = num(f.costo.value);
+  if (!costo || precioTocado) return;
+  const m = margenDe(f.categoria.value.trim());
+  f.precio.value = precioSugerido(costo, f.categoria.value.trim()).toFixed(2);
+  $('#ficha-precio-nota').textContent = `Sugerido: costo + ${m} %. Cámbialo si quieres.`;
+}
+
+// Traduce las categorías de Open Food Facts a las de la bodega.
+function categoriaDesde(tags = [], base) {
+  if (base === 'beauty') return 'Aseo personal';
+  if (base === 'products') return 'Limpieza';
+  const t = tags.join(' ');
+  const reglas = [
+    [/beer|wine|spirit|alcohol|liqueur|vodka|rum|pisco/, 'Licores'],
+    [/dair|milk|yogurt|cheese|butter|lacteo|leche/, 'Lácteos'],
+    [/beverage|drink|soda|water|juice|bebida|gaseosa|tea|coffee/, 'Bebidas'],
+    [/snack|biscuit|cookie|chocolate|candies|confection|sweet|galleta|chips|crisps/, 'Golosinas'],
+    [/bread|panader/, 'Panadería'],
+    [/vegetable|fruit|fresh/, 'Verduras'],
+    [/cereal|pasta|rice|oil|sugar|flour|canned|condiment|sauce|spice|legume|tuna|seasoning|grocer|noodle/, 'Abarrotes'],
+  ];
+  return reglas.find(([re]) => re.test(t))?.[1] || '';
+}
+
+// Busca el producto en las tres bases abiertas (alimentos, aseo personal y limpieza) a la vez.
+async function buscarEnBasesAbiertas(codigo) {
+  const bases = [['food', 'world.openfoodfacts.org'], ['beauty', 'world.openbeautyfacts.org'], ['products', 'world.openproductsfacts.org']];
+  const campos = 'product_name_es,product_name,generic_name_es,brands,quantity,categories_tags,image_front_small_url';
+  const ctl = new AbortController();
+  setTimeout(() => ctl.abort(), 5000);
+  const intentos = bases.map(async ([base, host]) => {
+    const r = await fetch(`https://${host}/api/v2/product/${codigo}.json?fields=${campos}`, { signal: ctl.signal });
+    const j = await r.json();
+    if (j.status !== 1 || !j.product) throw new Error('no está');
+    return { base, host, p: j.product };
+  });
+  try { return await Promise.any(intentos); } catch { return null; } finally { setTimeout(() => ctl.abort(), 0); }
+}
+
+async function autocompletar(codigo) {
+  const f = $('#form-producto');
+  f.precio.focus();
+  if (!navigator.onLine || !/^\d{8,14}$/.test(codigo)) { f.nombre.focus(); return; }
+  $('#ficha-fuente').textContent = 'Buscando datos del producto…';
+  const r = await buscarEnBasesAbiertas(codigo);
+  if (!$('#ficha').open || fichaActual?.codigo !== codigo) return;
+  if (!r) {
+    $('#ficha-fuente').textContent = 'No está en las bases abiertas: escribe el nombre una sola vez y quedará guardado.';
+    if (!f.nombre.value) f.nombre.focus();
+    return;
+  }
+  const { p, base, host } = r;
+  const nombreBase = (p.product_name_es || p.product_name || p.generic_name_es || '').trim();
+  const marca = (p.brands || '').split(',')[0].trim();
+  const yaTieneMarca = marca && sinTildes(nombreBase).includes(sinTildes(marca.split(' ')[0]));
+  const cantidad = (p.quantity || '').split('(')[0].trim(); // «216 g (9 galletas x 24 g)» → «216 g»
+  const yaTieneCantidad = cantidad && sinTildes(nombreBase).includes(sinTildes(cantidad).replace(/\s/g, ''));
+  const nombre = [nombreBase, yaTieneMarca ? '' : marca, yaTieneCantidad ? '' : cantidad].filter(Boolean).join(' ');
+  if (!f.nombre.value && nombre) f.nombre.value = nombre.slice(0, 80);
+  if (!f.categoria.value) f.categoria.value = categoriaDesde(p.categories_tags, base);
+  if (p.image_front_small_url) { fichaActual.imagen = p.image_front_small_url; pintarFotoFicha(p.image_front_small_url); }
+  $('#ficha-fuente').textContent = `Datos de ${host.replace('world.', '')}. Revisa el nombre y pon el precio.`;
+  sugerirPrecio();
+  if (!f.precio.value) f.costo.focus();
+}
+
+async function guardarFormulario(e, seguir = false) {
+  e?.preventDefault?.();
+  const f = $('#form-producto');
   if (!f.reportValidity()) return;
   const antes = await obtener('productos', fichaActual.codigo);
   const prod = {
@@ -463,15 +723,34 @@ async function guardarFormulario(e) {
     categoria: f.categoria.value.trim(),
     proveedor: f.proveedor.value.trim(),
     vence: f.vence.value || '',
+    imagen: fichaActual.imagen || antes?.imagen || '',
     creado: antes?.creado || new Date().toISOString(),
   };
+  if (prod.proveedor) guardarAjuste('ultimoProveedor', prod.proveedor);
   const dif = redondear3(prod.stock - (antes?.stock || 0));
   const mov = dif ? { tipo: antes ? 'ajuste' : 'entrada', cantidad: dif, precio: prod.precio, costo: prod.costo } : null;
   await guardarProducto(prod, mov);
   $('#ficha').close();
+  pitido();
+  if (fichaOpciones.desdeEscaner) {
+    if (fichaOpciones.luegoAlCarrito) agregarAlCarrito(prod);
+    if (modoEscaner === 'mercaderia' && !antes && prod.stock > 0) recepcion[prod.codigo] = prod.stock;
+    if (seguir && $('#escaner').open) {
+      pausarEscaner(false);
+      mostrarFlash(`${prod.nombre} guardado`);
+      pintarEscaneados();
+      return;
+    }
+    cerrarEscaner();
+    if (fichaOpciones.luegoAlCarrito) irA('vender');
+  } else if (fichaOpciones.luegoAlCarrito) { irA('vender'); agregarAlCarrito(prod); }
   avisar(antes ? 'Cambios guardados' : 'Producto registrado');
-  if (fichaOpciones.luegoAlCarrito) { irA('vender'); agregarAlCarrito(prod); }
   refrescar();
+}
+
+function cancelarFicha() {
+  $('#ficha').close();
+  if (fichaOpciones.desdeEscaner && $('#escaner').open) pausarEscaner(false);
 }
 
 async function borrarProducto() {
@@ -844,6 +1123,7 @@ function aplicarAjustes() {
   $('#letra-grande').checked = !!a.letraGrande;
   $('#sonido').checked = a.sonido !== false;
   $('#nombre-bodega').value = a.nombre || '';
+  $('#margen').value = a.margen ?? '';
 }
 
 // ---------- Búsqueda en venta ----------
@@ -891,10 +1171,13 @@ function eventos() {
   const acciones = {
     'escanear-venta': () => abrirEscaner('venta'),
     'escanear-producto': () => abrirEscaner('producto'),
+    'escanear-mercaderia': () => abrirEscaner('mercaderia'),
+    'zoom': cambiarZoom,
+    'guardar-seguir': () => guardarFormulario(null, true),
     'cerrar-escaner': cerrarEscaner,
     'linterna': alternarLinterna,
     'nuevo-sin-codigo': () => abrirFormulario({ codigo: 'BOD-' + Date.now().toString(36).toUpperCase() }),
-    'cerrar-ficha': () => $('#ficha').close(),
+    'cerrar-ficha': cancelarFicha,
     'borrar-producto': borrarProducto,
     'cerrar-detalle': () => $('#detalle').close(),
     'entrada': registrarEntrada,
@@ -1012,15 +1295,22 @@ function eventos() {
   alActivar('#lista-clientes [data-cliente]', (el) => abrirCliente(+el.dataset.cliente));
   alActivar('#r-ventas [data-venta]', (el) => abrirVenta(+el.dataset.venta));
 
-  $('#form-producto').addEventListener('submit', guardarFormulario);
+  $('#form-producto').addEventListener('submit', (e) => guardarFormulario(e, false));
+  $('#form-producto').costo.addEventListener('input', sugerirPrecio);
+  $('#form-producto').categoria.addEventListener('change', sugerirPrecio);
+  $('#form-producto').precio.addEventListener('input', () => { precioTocado = true; $('#ficha-precio-nota').textContent = ''; });
+  $('#ficha').addEventListener('cancel', (e) => { e.preventDefault(); cancelarFicha(); });
+  $('#video').addEventListener('click', enfocar);
+  $('#escaneados').addEventListener('click', (e) => { const b = e.target.closest('[data-deshacer]'); if (b) deshacerRecepcion(b.dataset.deshacer); });
+  $('#margen').addEventListener('change', (e) => guardarAjuste('margen', e.target.value.trim() === '' ? null : Math.max(0, num(e.target.value))));
   $('#form-cliente').addEventListener('submit', guardarCliente);
   $('#form-gasto').addEventListener('submit', guardarGasto);
   $('#form-manual').addEventListener('submit', (e) => {
     e.preventDefault();
     const c = $('#codigo-manual').value.trim();
     $('#codigo-manual').value = '';
-    ultimo = { codigo: '', t: 0 };
-    alLeer(c);
+    aceptado = { codigo: '', t: 0 };
+    if (c) alLeer(c);
   });
   $('#escaner').addEventListener('cancel', (e) => { e.preventDefault(); cerrarEscaner(); });
   $$('[data-paso]').forEach((b) => b.addEventListener('click', () => {
@@ -1048,5 +1338,5 @@ function eventos() {
   pintarCarrito();
   navigator.storage?.persist?.();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
-  window.__bodega = { obtenerTodos, obtener, guardarProducto, registrarVenta, alLeer, deudas }; // para pruebas
+  window.__bodega = { obtenerTodos, obtener, guardarProducto, registrarVenta, alLeer, deudas, digitoControlOk, precioSugerido, estado: () => ({ lector: lector?.tipo, tiempos: [...tiempos], carrito: carrito.map((i) => [i.nombre, i.cant]), recepcion: { ...recepcion } }) }; // para pruebas
 })();

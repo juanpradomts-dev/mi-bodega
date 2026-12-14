@@ -235,3 +235,24 @@ legend { font-size: .9rem; color: var(--gris); margin-bottom: 6px; padding: 0; }
 #carrito > li { flex-wrap: wrap; row-gap: 8px; }
 #carrito .nombre { flex-basis: 100%; }
 #carrito .monto { margin-left: auto; font-size: 1.15rem; }
+
+/* ---------- v3: escáner rápido y ficha con foto ---------- */
+.mira { left: 7%; right: 7%; top: 30%; bottom: 38%; transition: border-color .15s; }
+.mira .laser { position: absolute; left: 4%; right: 4%; top: 50%; height: 2px; background: #ff4d4d; box-shadow: 0 0 8px #ff4d4d; opacity: .85; }
+.mira.ok { border-color: #4cd07d; box-shadow: 0 0 0 999px rgb(0 0 0 / .35), 0 0 24px #4cd07d inset; }
+.escaner-titulo { position: absolute; top: 14px; left: 16px; margin: 0; font-weight: 800; font-size: 1.15rem; text-shadow: 0 1px 4px #000; }
+.controles-camara { position: absolute; top: 10px; right: 12px; display: flex; gap: 10px; }
+.boton-camara { width: 56px; height: 56px; border-radius: 50%; border: 0; background: rgb(0 0 0 / .55); color: #fff; font-size: 1.2rem; font-weight: 800; cursor: pointer; }
+.boton-camara.on { background: var(--ambar); color: var(--tinta); }
+.flash { position: absolute; left: 50%; top: 18%; transform: translate(-50%, 8px); margin: 0; max-width: 88%; padding: 10px 18px; border-radius: 99px; background: #1f8a4c; color: #fff; font-weight: 800; text-align: center; opacity: 0; pointer-events: none; transition: opacity .12s, transform .12s; }
+.flash.mal { background: var(--ambar); color: var(--tinta); }
+.flash.ver { opacity: 1; transform: translate(-50%, 0); }
+.escaner.pausa video { filter: brightness(.4); }
+.escaneados li { align-items: center; }
+.mini.claro { color: #fff; border: 1px solid #666; border-radius: 8px; min-width: 44px; }
+.ficha-cabeza { display: flex; gap: 12px; align-items: center; }
+.ficha-cabeza img { width: 64px; height: 64px; object-fit: contain; background: #fff; border: 1px solid var(--borde); border-radius: 12px; flex: none; }
+.fuente { margin: 0; font-size: .85rem; color: var(--verde); background: var(--verde-claro); border-radius: 8px; padding: 6px 10px; }
+.fuente:empty, #ficha-precio-nota:empty { display: none; }
+.miniatura { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: 8px; flex: none; }
+@media (prefers-reduced-motion: reduce) { .flash { transform: translate(-50%, 0); } }
