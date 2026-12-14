@@ -256,3 +256,10 @@ legend { font-size: .9rem; color: var(--gris); margin-bottom: 6px; padding: 0; }
 .fuente:empty, #ficha-precio-nota:empty { display: none; }
 .miniatura { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: 8px; flex: none; }
 @media (prefers-reduced-motion: reduce) { .flash { transform: translate(-50%, 0); } }
+
+.campo-dictado { display: flex; gap: 8px; align-items: flex-end; }
+.campo-dictado label { flex: 1; }
+.dictar { flex: none; width: 56px; height: 52px; border-radius: var(--radio); border: 2px solid var(--verde); background: #fff; font-size: 1.4rem; cursor: pointer; }
+.dictar.on { background: var(--rojo); border-color: var(--rojo); animation: latido 1s infinite; }
+@keyframes latido { 50% { opacity: .6; } }
+@media (prefers-reduced-motion: reduce) { .dictar.on { animation: none; } }

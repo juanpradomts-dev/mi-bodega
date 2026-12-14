@@ -2,7 +2,7 @@
    Datos: IndexedDB en el propio teléfono. Lector: barcode-detector (ZXing-C++ WASM, MIT).
    QR de etiquetas: qrcode-generator (MIT). */
 'use strict';
-const VERSION_APP = '14-dic-2026 · escáner rápido';
+const VERSION_APP = '14-dic-2026 · dictado y prefijos';
 
 // ---------- Base de datos ----------
 const DB_NOMBRE = 'mi-bodega';
@@ -615,6 +615,7 @@ async function abrirFormulario(prod, opciones = {}) {
   $('#guardar-seguir').hidden = !opciones.desdeEscaner;
   $('#guardar-normal').textContent = opciones.desdeEscaner ? 'Guardar y cerrar' : 'Guardar';
   pintarFotoFicha(prod.imagen);
+  $('#dictar').hidden = !Reconocer;
   const ps = await obtenerTodos('productos');
   const unicos = (arr) => arr.filter((c, i, a) => c && a.indexOf(c) === i);
   $('#categorias').innerHTML = unicos([...Object.keys(MARGEN_CATEGORIA), ...ps.map((p) => p.categoria)])
@@ -680,18 +681,53 @@ async function buscarEnBasesAbiertas(codigo) {
   try { return await Promise.any(intentos); } catch { return null; } finally { setTimeout(() => ctl.abort(), 0); }
 }
 
+// Los productos de una misma empresa comparten el inicio del código de barras (prefijo GS1: en Perú, 775 + el número de la empresa).
+// Si ya registró otro producto de esa empresa, se sugieren su marca, categoría y proveedor, sin internet.
+async function deducirPorPrefijo(codigo) {
+  if (!/^\d{12,13}$/.test(codigo)) return null;
+  const ps = (await obtenerTodos('productos')).filter((p) => /^\d{12,13}$/.test(p.codigo) && p.codigo !== codigo);
+  for (const n of [10, 9, 8, 7]) {
+    const iguales = ps.filter((p) => p.codigo.slice(0, n) === codigo.slice(0, n));
+    if (!iguales.length) continue;
+    const masComun = (arr) => {
+      const c = {};
+      for (const x of arr.filter(Boolean)) c[x] = (c[x] || 0) + 1;
+      return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    };
+    // La marca es la palabra que se repite en los nombres de esa empresa (p. ej. «Gloria»).
+    const palabras = iguales.map((p) => new Set(p.nombre.split(/\s+/).filter((w) => w.length > 2 && !/\d/.test(w))));
+    const comunes = [...palabras[0]].filter((w) => palabras.every((s) => [...s].some((x) => sinTildes(x) === sinTildes(w))));
+    const proveedor = masComun(iguales.map((p) => p.proveedor));
+    // Solo se propone la marca si es segura: la palabra común también está en el proveedor, o es la única palabra común.
+    const enProveedor = comunes.find((w) => sinTildes(proveedor).includes(sinTildes(w)));
+    const marca = iguales.length > 1 ? enProveedor || (comunes.length === 1 ? comunes[0] : '') : '';
+    return { marca, categoria: masComun(iguales.map((p) => p.categoria)), proveedor, parecidos: iguales.length, ejemplo: iguales[0].nombre };
+  }
+  return null;
+}
+
 async function autocompletar(codigo) {
   const f = $('#form-producto');
   f.precio.focus();
+  const d = await deducirPorPrefijo(codigo);
+  if (d && $('#ficha').open && fichaActual?.codigo === codigo) {
+    if (!f.categoria.value && d.categoria) f.categoria.value = d.categoria;
+    if (d.proveedor) f.proveedor.value = d.proveedor;
+    if (!f.nombre.value && d.marca) f.nombre.value = d.marca + ' ';
+    $('#ficha-fuente').textContent = `Es de la misma empresa que «${d.ejemplo}»${d.parecidos > 1 ? ` y ${d.parecidos - 1} más` : ''}: puse su categoría y proveedor.`;
+  }
   if (!navigator.onLine || !/^\d{8,14}$/.test(codigo)) { f.nombre.focus(); return; }
-  $('#ficha-fuente').textContent = 'Buscando datos del producto…';
+  const previo = $('#ficha-fuente').textContent;
+  $('#ficha-fuente').textContent = (previo ? previo + ' ' : '') + 'Buscando más datos…';
   const r = await buscarEnBasesAbiertas(codigo);
   if (!$('#ficha').open || fichaActual?.codigo !== codigo) return;
   if (!r) {
-    $('#ficha-fuente').textContent = 'No está en las bases abiertas: escribe el nombre una sola vez y quedará guardado.';
-    if (!f.nombre.value) f.nombre.focus();
+    $('#ficha-fuente').textContent = (previo ? previo + ' ' : '') + 'Escribe o dicta 🎤 el nombre una sola vez y quedará guardado.';
+    f.nombre.focus();
+    const n = f.nombre.value; f.nombre.setSelectionRange?.(n.length, n.length);
     return;
   }
+  if (d?.marca && f.nombre.value.trim() === d.marca) f.nombre.value = '';
   const { p, base, host } = r;
   const nombreBase = (p.product_name_es || p.product_name || p.generic_name_es || '').trim();
   const marca = (p.brands || '').split(',')[0].trim();
@@ -793,6 +829,29 @@ async function registrarEntrada() {
   pitido();
   avisar(`+${cantTxt(n, p.unidad)} ${p.nombre}. Ahora hay ${cantTxt(p.stock, p.unidad)}.`);
   refrescar();
+}
+
+// ---------- Dictado por voz (nombre del producto) ----------
+const Reconocer = window.SpeechRecognition || window.webkitSpeechRecognition;
+function dictarNombre() {
+  if (!Reconocer) return avisar('Este celular no permite dictar aquí. Escribe el nombre.');
+  const r = new Reconocer();
+  r.lang = 'es-PE';
+  r.interimResults = false;
+  r.maxAlternatives = 1;
+  const b = $('#dictar');
+  b.classList.add('on'); b.setAttribute('aria-label', 'Escuchando…');
+  r.onresult = (e) => {
+    let t = e.results[0][0].transcript.trim();
+    t = t.charAt(0).toUpperCase() + t.slice(1);
+    const f = $('#form-producto');
+    const actual = f.nombre.value.trim();
+    f.nombre.value = (actual && !sinTildes(t).startsWith(sinTildes(actual)) ? actual + ' ' : '') + t;
+    f.costo.focus();
+  };
+  r.onerror = (e) => avisar(e.error === 'not-allowed' ? 'Dale permiso al micrófono para dictar' : 'No te escuché bien, intenta otra vez');
+  r.onend = () => { b.classList.remove('on'); b.setAttribute('aria-label', 'Dictar el nombre'); };
+  r.start();
 }
 
 // ---------- Fiado ----------
@@ -1215,6 +1274,7 @@ function eventos() {
     'exportar-ventas': exportarVentas,
     'exportar-fiado': exportarFiado,
     'instalar': instalar,
+    'dictar': dictarNombre,
     'actualizar-app': async () => {
       avisar('Buscando actualización…');
       const r = await navigator.serviceWorker?.getRegistration();

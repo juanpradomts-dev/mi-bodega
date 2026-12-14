@@ -1,5 +1,5 @@
 // Guarda la app en el celular para que abra sin internet.
-const VERSION = 'bodega-v5';
+const VERSION = 'bodega-v6';
 const ARCHIVOS = [
   './', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
   'vendor/barcode-detector-3.2.6.js', 'vendor/qrcode-generator-2.0.4.js', 'lector-worker.js', 'vendor/zxing_reader.wasm',
