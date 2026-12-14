@@ -1,48 +1,50 @@
-/* Mi Bodega — inventario y ventas escaneando con el celular.
-   Datos: IndexedDB en el propio teléfono. Lector: barcode-detector (ZXing-C++ WASM, MIT). */
+/* Mi Bodega — inventario, ventas, fiado y caja escaneando con el celular.
+   Datos: IndexedDB en el propio teléfono. Lector: barcode-detector (ZXing-C++ WASM, MIT).
+   QR de etiquetas: qrcode-generator (MIT). */
 'use strict';
 
 // ---------- Base de datos ----------
 const DB_NOMBRE = 'mi-bodega';
+const STORES = ['productos', 'movimientos', 'ventas', 'clientes', 'abonos', 'gastos'];
 let db;
 
 function abrirDB() {
   return new Promise((ok, mal) => {
-    const req = indexedDB.open(DB_NOMBRE, 1);
-    req.onupgradeneeded = () => {
+    const req = indexedDB.open(DB_NOMBRE, 2);
+    req.onupgradeneeded = (e) => {
       const d = req.result;
-      const p = d.createObjectStore('productos', { keyPath: 'codigo' });
-      p.createIndex('nombre', 'nombre');
-      const m = d.createObjectStore('movimientos', { keyPath: 'id', autoIncrement: true });
-      m.createIndex('fecha', 'fecha');
-      const v = d.createObjectStore('ventas', { keyPath: 'id', autoIncrement: true });
-      v.createIndex('fecha', 'fecha');
+      if (e.oldVersion < 1) {
+        d.createObjectStore('productos', { keyPath: 'codigo' }).createIndex('nombre', 'nombre');
+        d.createObjectStore('movimientos', { keyPath: 'id', autoIncrement: true }).createIndex('fecha', 'fecha');
+        d.createObjectStore('ventas', { keyPath: 'id', autoIncrement: true }).createIndex('fecha', 'fecha');
+      }
+      if (e.oldVersion < 2) {
+        d.createObjectStore('clientes', { keyPath: 'id', autoIncrement: true });
+        d.createObjectStore('abonos', { keyPath: 'id', autoIncrement: true }).createIndex('clienteId', 'clienteId');
+        d.createObjectStore('gastos', { keyPath: 'id', autoIncrement: true }).createIndex('fecha', 'fecha');
+      }
     };
     req.onsuccess = () => ok(req.result);
     req.onerror = () => mal(req.error);
   });
 }
 
+// Ejecuta fn dentro de una transacción y espera a que termine. fn puede devolver un valor (o un objeto {v}) que se resuelve al final.
 function tx(stores, modo, fn) {
   return new Promise((ok, mal) => {
     const t = db.transaction(stores, modo);
-    let res;
-    t.oncomplete = () => ok(res);
+    const caja = {};
+    t.oncomplete = () => ok(caja.v);
     t.onerror = () => mal(t.error);
     t.onabort = () => mal(t.error);
-    res = fn(t);
+    fn(t, caja);
   });
 }
 const pedir = (r) => new Promise((ok, mal) => { r.onsuccess = () => ok(r.result); r.onerror = () => mal(r.error); });
-
-async function obtenerTodos(store) {
-  const t = db.transaction([store], 'readonly');
-  return pedir(t.objectStore(store).getAll());
-}
-async function obtener(store, k) {
-  const t = db.transaction([store], 'readonly');
-  return pedir(t.objectStore(store).get(k));
-}
+const obtenerTodos = (store) => pedir(db.transaction([store], 'readonly').objectStore(store).getAll());
+const obtener = (store, k) => pedir(db.transaction([store], 'readonly').objectStore(store).get(k));
+const poner = (store, obj) => tx([store], 'readwrite', (t, c) => { t.objectStore(store).put(obj).onsuccess = (e) => { c.v = e.target.result; }; });
+const borrar = (store, k) => tx([store], 'readwrite', (t) => t.objectStore(store).delete(k));
 
 // Guarda un producto y, si cambia el stock, deja el movimiento.
 async function guardarProducto(prod, mov) {
@@ -53,37 +55,74 @@ async function guardarProducto(prod, mov) {
   });
 }
 
-async function registrarVenta(items) {
+// Registra la venta, baja el stock y deja los movimientos, todo en una sola transacción.
+async function registrarVenta(items, pago) {
   const fecha = new Date().toISOString();
   const total = redondear(items.reduce((s, i) => s + i.precio * i.cant, 0));
-  await tx(['productos', 'movimientos', 'ventas'], 'readwrite', (t) => {
+  const venta = { fecha, items, total, ...pago };
+  const id = await tx(['productos', 'movimientos', 'ventas'], 'readwrite', (t, c) => {
     const ps = t.objectStore('productos');
-    const vreq = t.objectStore('ventas').add({ fecha, items, total });
+    const vreq = t.objectStore('ventas').add(venta);
     vreq.onsuccess = () => {
-      const ventaId = vreq.result;
+      c.v = vreq.result;
       for (const it of items) {
-        t.objectStore('movimientos').add({ fecha, codigo: it.codigo, nombre: it.nombre, tipo: 'venta', cantidad: -it.cant, precio: it.precio, costo: it.costo, ventaId });
-        const g = ps.get(it.codigo);
-        g.onsuccess = () => {
-          const p = g.result;
-          if (p) { p.stock = (p.stock || 0) - it.cant; p.actualizado = fecha; ps.put(p); }
+        t.objectStore('movimientos').add({ fecha, codigo: it.codigo, nombre: it.nombre, tipo: 'venta', cantidad: -it.cant, precio: it.precio, costo: it.costo, ventaId: c.v });
+        ps.get(it.codigo).onsuccess = (e) => {
+          const p = e.target.result;
+          if (p) { p.stock = redondear3((p.stock || 0) - it.cant); p.actualizado = fecha; ps.put(p); }
         };
       }
     };
   });
-  return total;
+  return { id, total };
+}
+
+async function anularVenta(id) {
+  const fecha = new Date().toISOString();
+  await tx(['productos', 'movimientos', 'ventas'], 'readwrite', (t) => {
+    const vs = t.objectStore('ventas');
+    vs.get(id).onsuccess = (e) => {
+      const v = e.target.result;
+      if (!v || v.anulada) return;
+      v.anulada = fecha;
+      vs.put(v);
+      const ps = t.objectStore('productos');
+      for (const it of v.items) {
+        t.objectStore('movimientos').add({ fecha, codigo: it.codigo, nombre: it.nombre, tipo: 'anulación', cantidad: it.cant, ventaId: id });
+        ps.get(it.codigo).onsuccess = (ev) => {
+          const p = ev.target.result;
+          if (p) { p.stock = redondear3((p.stock || 0) + it.cant); p.actualizado = fecha; ps.put(p); }
+        };
+      }
+    };
+  });
 }
 
 // ---------- Utilidades ----------
 const $ = (s) => document.querySelector(s);
-const soles = (n) => 'S/ ' + (Number(n) || 0).toFixed(2);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const soles = (n) => { const v = Math.round((Number(n) || 0) * 100) / 100; return (v < 0 ? '− S/ ' : 'S/ ') + Math.abs(v).toFixed(2); };
 const redondear = (n) => Math.round(n * 100) / 100;
+const redondear3 = (n) => Math.round(n * 1000) / 1000;
 const num = (s) => { const v = parseFloat(String(s ?? '').replace(',', '.')); return Number.isFinite(v) ? v : 0; };
-const ent = (s) => { const v = parseInt(s, 10); return Number.isFinite(v) ? v : 0; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const diaLocal = (d) => new Date(d).toLocaleDateString('en-CA'); // AAAA-MM-DD en la hora del celular
-const sinTildes = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const hoyLocal = () => diaLocal(new Date());
+const sinTildes = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 const nivel = (p) => (p.stock <= 0 ? 'cero' : p.stock <= (p.minimo ?? 3) ? 'bajo' : '');
+const cantTxt = (c, u) => (u === 'kg' ? `${redondear3(c)} kg` : String(redondear3(c)));
+const hora = (f) => new Date(f).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' });
+const fechaCorta = (f) => new Date(f).toLocaleDateString('es-PE', { day: 'numeric', month: 'short' });
+const PAGO = { efectivo: 'Efectivo', yape: 'Yape', plin: 'Plin', fiado: 'Fiado' };
+const ajustes = () => JSON.parse(localStorage.getItem('ajustes') || '{}');
+const guardarAjuste = (k, v) => localStorage.setItem('ajustes', JSON.stringify({ ...ajustes(), [k]: v }));
+const nombreBodega = () => ajustes().nombre || 'la bodega';
+
+function diasParaVencer(p) {
+  if (!p.vence) return null;
+  const hoy = new Date(hoyLocal() + 'T00:00');
+  return Math.round((new Date(p.vence + 'T00:00') - hoy) / 86400000);
+}
 
 let avisoTimer;
 function avisar(txt) {
@@ -91,38 +130,49 @@ function avisar(txt) {
   a.textContent = txt;
   a.classList.add('ver');
   clearTimeout(avisoTimer);
-  avisoTimer = setTimeout(() => a.classList.remove('ver'), 2600);
+  avisoTimer = setTimeout(() => a.classList.remove('ver'), 2800);
 }
 
 let audio;
 function pitido(ok = true) {
-  try {
-    audio ||= new (window.AudioContext || window.webkitAudioContext)();
-    const o = audio.createOscillator(), g = audio.createGain();
-    o.frequency.value = ok ? 1250 : 330;
-    g.gain.setValueAtTime(0.18, audio.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + (ok ? 0.12 : 0.3));
-    o.connect(g).connect(audio.destination);
-    o.start(); o.stop(audio.currentTime + 0.3);
-  } catch { /* sin sonido */ }
+  if (ajustes().sonido !== false) {
+    try {
+      audio ||= new (window.AudioContext || window.webkitAudioContext)();
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = ok ? 1250 : 330;
+      g.gain.setValueAtTime(0.18, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + (ok ? 0.12 : 0.3));
+      o.connect(g).connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + 0.3);
+    } catch { /* sin sonido */ }
+  }
   navigator.vibrate?.(ok ? 60 : [80, 60, 80]);
 }
 
+function abrirWhatsApp(texto, telefono = '') {
+  const tel = String(telefono).replace(/\D/g, '');
+  const destino = tel ? (tel.length === 9 ? '51' + tel : tel) : '';
+  window.open(`https://wa.me/${destino}?text=${encodeURIComponent(texto)}`, '_blank', 'noopener');
+}
+
 // ---------- Navegación ----------
-const TITULOS = { vender: 'Vender', productos: 'Productos', resumen: 'Resumen', mas: 'Más' };
+const TITULOS = { vender: 'Vender', productos: 'Productos', fiado: 'Fiado', resumen: 'Resumen', mas: 'Más' };
+let vistaActual = 'vender';
 function irA(vista) {
-  document.querySelectorAll('.vista').forEach((v) => v.classList.toggle('activa', v.id === 'vista-' + vista));
-  document.querySelectorAll('.nav button').forEach((b) => b.toggleAttribute('aria-current', b.dataset.vista === vista));
-  document.querySelectorAll('.nav button[aria-current]').forEach((b) => b.setAttribute('aria-current', 'page'));
+  vistaActual = vista;
+  $$('.vista').forEach((v) => v.classList.toggle('activa', v.id === 'vista-' + vista));
+  $$('.nav button').forEach((b) => (b.dataset.vista === vista ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
   $('#titulo').textContent = TITULOS[vista];
-  if (vista === 'productos') pintarProductos();
-  if (vista === 'resumen') pintarResumen();
-  if (vista === 'mas') pintarInfo();
+  scrollTo(0, 0);
+  refrescar();
+}
+function refrescar() {
+  ({ productos: pintarProductos, fiado: pintarClientes, resumen: pintarResumen, mas: pintarInfo }[vistaActual])?.();
 }
 
 // ---------- Escáner ----------
 const FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'];
-let detector, stream, bucle, modoEscaner, ultimo = { codigo: '', t: 0 };
+let detector, stream, bucle, modoEscaner, ultimo = { codigo: '', t: 0 }, linternaOn = false;
 
 function crearDetector() {
   if (detector) return detector;
@@ -139,6 +189,7 @@ async function abrirEscaner(modo) {
   modoEscaner = modo;
   $('#escaneados').innerHTML = '';
   $('#escaner-msg').textContent = 'Apunta al código de barras';
+  $('#linterna').hidden = true;
   $('#escaner').showModal();
   try {
     crearDetector();
@@ -148,13 +199,23 @@ async function abrirEscaner(modo) {
     const v = $('#video');
     v.srcObject = stream;
     await v.play();
+    const pista = stream.getVideoTracks()[0];
+    if (pista?.getCapabilities?.().torch) $('#linterna').hidden = false;
     leer();
   } catch (e) {
     console.warn(e);
-    $('#escaner-msg').textContent = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1'
+    $('#escaner-msg').textContent = location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname)
       ? 'No se pudo abrir la cámara. Revisa el permiso o escribe el código abajo.'
       : 'La cámara necesita abrir la app con https. Escribe el código abajo.';
   }
+}
+
+async function alternarLinterna() {
+  const pista = stream?.getVideoTracks()[0];
+  if (!pista) return;
+  linternaOn = !linternaOn;
+  try { await pista.applyConstraints({ advanced: [{ torch: linternaOn }] }); } catch { linternaOn = false; }
+  $('#linterna').setAttribute('aria-label', linternaOn ? 'Apagar linterna' : 'Prender linterna');
 }
 
 function leer() {
@@ -175,7 +236,8 @@ function cerrarEscaner() {
   clearTimeout(bucle);
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
-  $('#escaner').close();
+  linternaOn = false;
+  if ($('#escaner').open) $('#escaner').close();
 }
 
 async function alLeer(codigo) {
@@ -198,9 +260,9 @@ async function alLeer(codigo) {
     pitido();
     agregarAlCarrito(prod);
     const li = document.createElement('li');
-    li.innerHTML = `<span>${esc(prod.nombre)}</span><b>${soles(prod.precio)}</b>`;
+    li.innerHTML = `<span>${esc(prod.nombre)}</span><b>${soles(prod.precio)}${prod.unidad === 'kg' ? '/kg' : ''}</b>`;
     $('#escaneados').prepend(li);
-    $('#escaner-msg').textContent = `${carrito.reduce((s, i) => s + i.cant, 0)} productos · ${soles(totalCarrito())}`;
+    $('#escaner-msg').textContent = `${carrito.length} producto${carrito.length === 1 ? '' : 's'} · ${soles(totalCarrito())}`;
   } else {
     pitido(!!prod);
     cerrarEscaner();
@@ -208,26 +270,29 @@ async function alLeer(codigo) {
   }
 }
 
-// ---------- Carrito / venta ----------
+// ---------- Carrito ----------
 let carrito = [];
 const totalCarrito = () => redondear(carrito.reduce((s, i) => s + i.precio * i.cant, 0));
 
 function agregarAlCarrito(p) {
   const it = carrito.find((i) => i.codigo === p.codigo);
-  if (it) it.cant++;
-  else carrito.unshift({ codigo: p.codigo, nombre: p.nombre, precio: p.precio, costo: p.costo || 0, cant: 1, stock: p.stock });
+  if (it) it.cant = redondear3(it.cant + (p.unidad === 'kg' ? 0.25 : 1));
+  else carrito.unshift({ codigo: p.codigo, nombre: p.nombre, precio: p.precio, costo: p.costo || 0, cant: p.unidad === 'kg' ? 0.25 : 1, stock: p.stock, unidad: p.unidad || 'u' });
   pintarCarrito();
+  if (p.unidad === 'kg' && !$('#escaner').open) {
+    const i = carrito.findIndex((x) => x.codigo === p.codigo);
+    setTimeout(() => { const inp = $(`#carrito input[data-i="${i}"]`); inp?.focus(); inp?.select(); }, 50);
+  }
 }
 
 function pintarCarrito() {
-  const ul = $('#carrito');
-  ul.innerHTML = carrito.map((i, n) => `
+  $('#carrito').innerHTML = carrito.map((i, n) => `
     <li>
-      <div class="nombre"><b>${esc(i.nombre)}</b><small>${soles(i.precio)} c/u${i.stock - i.cant < 0 ? ' · ⚠ no alcanza el stock' : ''}</small></div>
+      <div class="nombre"><b>${esc(i.nombre)}</b><small>${soles(i.precio)} ${i.unidad === 'kg' ? 'el kilo' : 'c/u'}${i.stock - i.cant < 0 ? ' · ⚠ no alcanza el stock' : ''}</small></div>
       <div class="cant">
-        <button data-cant="-1" data-i="${n}" aria-label="Quitar uno de ${esc(i.nombre)}">−</button>
-        <span>${i.cant}</span>
-        <button data-cant="1" data-i="${n}" aria-label="Agregar uno de ${esc(i.nombre)}">+</button>
+        <button data-cant="-1" data-i="${n}" aria-label="Quitar de ${esc(i.nombre)}">−</button>
+        <input data-i="${n}" inputmode="decimal" value="${redondear3(i.cant)}" aria-label="Cantidad de ${esc(i.nombre)}${i.unidad === 'kg' ? ' en kilos' : ''}">
+        <button data-cant="1" data-i="${n}" aria-label="Agregar a ${esc(i.nombre)}">+</button>
       </div>
       <span class="monto">${soles(i.precio * i.cant)}</span>
     </li>`).join('');
@@ -236,14 +301,74 @@ function pintarCarrito() {
   $('#total-venta').textContent = soles(totalCarrito());
 }
 
-async function cobrar() {
+// ---------- Cobro ----------
+function abrirCobro() {
   if (!carrito.length) return;
-  const items = carrito.map(({ codigo, nombre, precio, costo, cant }) => ({ codigo, nombre, precio, costo, cant }));
-  const total = await registrarVenta(items);
+  const total = totalCarrito();
+  $('#cobro-total').textContent = soles(total);
+  $('#recibido').value = '';
+  $('#cliente-fiado').value = '';
+  $('#cliente-fiado-info').textContent = '';
+  document.querySelector('input[name=pago][value=efectivo]').checked = true;
+  // Billetes y monedas que tienen sentido para este total.
+  const opciones = [total, ...[5, 10, 20, 50, 100, 200].filter((b) => b > total)].slice(0, 5);
+  $('#rapidos').innerHTML = opciones.map((b, i) => `<button type="button" data-recibido="${b}">${i === 0 ? 'Justo' : 'S/ ' + b}</button>`).join('');
+  mostrarPanelPago();
+  calcularVuelto();
+  cargarNombresClientes();
+  $('#cobro').showModal();
+}
+
+function mostrarPanelPago() {
+  const m = document.querySelector('input[name=pago]:checked').value;
+  $('#panel-efectivo').hidden = m !== 'efectivo';
+  $('#panel-fiado').hidden = m !== 'fiado';
+  if (m === 'fiado') setTimeout(() => $('#cliente-fiado').focus(), 50);
+}
+
+function calcularVuelto() {
+  const recibido = num($('#recibido').value);
+  const v = recibido ? redondear(recibido - totalCarrito()) : 0;
+  $('#vuelto').textContent = v < 0 ? `Faltan ${soles(-v)}` : soles(v);
+  $('#vuelto').classList.toggle('falta', v < 0);
+}
+
+async function cargarNombresClientes() {
+  const cs = await obtenerTodos('clientes');
+  $('#lista-nombres-clientes').innerHTML = cs.map((c) => `<option value="${esc(c.nombre)}">`).join('');
+}
+
+async function buscarClientePorNombre(nombre) {
+  const n = sinTildes(nombre.trim());
+  return (await obtenerTodos('clientes')).find((c) => sinTildes(c.nombre) === n);
+}
+
+async function confirmarCobro() {
+  if (!carrito.length) return;
+  const metodo = document.querySelector('input[name=pago]:checked').value;
+  const total = totalCarrito();
+  const pago = { pago: metodo };
+  if (metodo === 'efectivo') {
+    const recibido = num($('#recibido').value);
+    if (recibido && recibido < total) return avisar('Lo que te dio no alcanza para el total');
+    if (recibido) { pago.recibido = recibido; pago.vuelto = redondear(recibido - total); }
+  }
+  if (metodo === 'fiado') {
+    const nombre = $('#cliente-fiado').value.trim();
+    if (!nombre) { $('#cliente-fiado').focus(); return avisar('Escribe el nombre de quien se lo lleva fiado'); }
+    let c = await buscarClientePorNombre(nombre);
+    if (!c) { c = { nombre, telefono: '', nota: '', creado: new Date().toISOString() }; c.id = await poner('clientes', c); }
+    pago.clienteId = c.id;
+    pago.clienteNombre = c.nombre;
+  }
+  const items = carrito.map(({ codigo, nombre, precio, costo, cant, unidad }) => ({ codigo, nombre, precio, costo, cant, unidad }));
+  await registrarVenta(items, pago);
   carrito = [];
   pintarCarrito();
+  $('#cobro').close();
   pitido();
-  avisar(`Venta guardada: ${soles(total)}`);
+  avisar(metodo === 'fiado' ? `Fiado a ${pago.clienteNombre}: ${soles(total)}`
+    : pago.vuelto ? `Venta guardada. Vuelto: ${soles(pago.vuelto)}` : `Venta guardada: ${soles(total)}`);
 }
 
 // ---------- Productos ----------
@@ -253,15 +378,20 @@ async function pintarProductos() {
   const q = sinTildes($('#buscar-producto').value.trim());
   let ps = await obtenerTodos('productos');
   $('#productos-vacio').hidden = ps.length > 0;
-  if (q) ps = ps.filter((p) => sinTildes(`${p.nombre} ${p.categoria || ''} ${p.codigo}`).includes(q));
+  if (q) ps = ps.filter((p) => sinTildes(`${p.nombre} ${p.categoria || ''} ${p.proveedor || ''} ${p.codigo}`).includes(q));
   if (filtro === 'bajo') ps = ps.filter((p) => nivel(p) === 'bajo');
   if (filtro === 'cero') ps = ps.filter((p) => nivel(p) === 'cero');
-  ps.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
-  $('#lista-productos').innerHTML = ps.map((p) => `
+  if (filtro === 'vence') ps = ps.filter((p) => { const d = diasParaVencer(p); return d !== null && d <= 15; }).sort((a, b) => a.vence.localeCompare(b.vence));
+  else ps.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  $('#lista-productos').innerHTML = ps.map((p) => {
+    const d = diasParaVencer(p);
+    const v = d === null ? '' : d < 0 ? ' · <span class="rojo">vencido</span>' : d <= 7 ? ` · <span class="rojo">vence en ${d} d</span>` : '';
+    return `
     <li class="producto" data-codigo="${esc(p.codigo)}" tabindex="0" role="button">
-      <div class="nombre"><b>${esc(p.nombre)}</b><small>${soles(p.precio)}${p.categoria ? ' · ' + esc(p.categoria) : ''}</small></div>
-      <span class="stock ${nivel(p)}" aria-label="Quedan ${p.stock}">${p.stock}</span>
-    </li>`).join('');
+      <div class="nombre"><b>${esc(p.nombre)}</b><small>${soles(p.precio)}${p.unidad === 'kg' ? '/kg' : ''}${p.categoria ? ' · ' + esc(p.categoria) : ''}${v}</small></div>
+      <span class="stock ${nivel(p)}" aria-label="Quedan ${cantTxt(p.stock, p.unidad)}">${cantTxt(p.stock, p.unidad)}</span>
+    </li>`;
+  }).join('');
 }
 
 let fichaActual = null, fichaOpciones = {};
@@ -272,17 +402,22 @@ async function abrirFormulario(prod, opciones = {}) {
   const f = $('#form-producto');
   const existe = !!prod.nombre;
   $('#ficha-titulo').textContent = existe ? 'Editar producto' : 'Producto nuevo';
-  $('#ficha-codigo').textContent = prod.codigo.startsWith('BOD-') ? 'Sin código de barras' : 'Código: ' + prod.codigo;
+  $('#ficha-codigo').textContent = prod.codigo.startsWith('BOD-') ? 'Sin código de barras (puedes imprimirle una etiqueta QR)' : 'Código: ' + prod.codigo;
   f.nombre.value = prod.nombre || '';
   f.precio.value = prod.precio ?? '';
   f.costo.value = prod.costo || '';
   f.stock.value = prod.stock ?? 0;
   f.minimo.value = prod.minimo ?? 3;
   f.categoria.value = prod.categoria || '';
+  f.proveedor.value = prod.proveedor || '';
+  f.vence.value = prod.vence || '';
+  f.querySelector(`input[name=unidad][value="${prod.unidad === 'kg' ? 'kg' : 'u'}"]`).checked = true;
   f.querySelector('[data-accion=borrar-producto]').hidden = !existe;
-  const cats = [...new Set((await obtenerTodos('productos')).map((p) => p.categoria).filter(Boolean))];
-  $('#categorias').innerHTML = ['Abarrotes', 'Bebidas', 'Lácteos', 'Golosinas', 'Limpieza', 'Aseo personal', 'Panadería', ...cats]
-    .filter((c, i, a) => a.indexOf(c) === i).map((c) => `<option value="${esc(c)}">`).join('');
+  const ps = await obtenerTodos('productos');
+  const unicos = (arr) => arr.filter((c, i, a) => c && a.indexOf(c) === i);
+  $('#categorias').innerHTML = unicos(['Abarrotes', 'Bebidas', 'Lácteos', 'Golosinas', 'Limpieza', 'Aseo personal', 'Panadería', 'Verduras', ...ps.map((p) => p.categoria)])
+    .map((c) => `<option value="${esc(c)}">`).join('');
+  $('#proveedores').innerHTML = unicos(ps.map((p) => p.proveedor)).map((c) => `<option value="${esc(c)}">`).join('');
   $('#ficha').showModal();
   if (!existe && !prod.codigo.startsWith('BOD-')) sugerirNombre(prod.codigo);
   else f.nombre.focus();
@@ -296,7 +431,7 @@ async function sugerirNombre(codigo) {
   try {
     const ctl = new AbortController();
     setTimeout(() => ctl.abort(), 4000);
-    const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${codigo}.json?fields=product_name_es,product_name,brands,categories_tags`, { signal: ctl.signal });
+    const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${codigo}.json?fields=product_name_es,product_name,brands`, { signal: ctl.signal });
     const j = await r.json();
     const p = j.product;
     if (j.status === 1 && p && !f.nombre.value) {
@@ -322,99 +457,310 @@ async function guardarFormulario(e) {
     nombre: f.nombre.value.trim(),
     precio: redondear(num(f.precio.value)),
     costo: redondear(num(f.costo.value)),
-    stock: ent(f.stock.value),
-    minimo: ent(f.minimo.value),
+    unidad: f.unidad.value,
+    stock: redondear3(num(f.stock.value)),
+    minimo: redondear3(num(f.minimo.value)),
     categoria: f.categoria.value.trim(),
+    proveedor: f.proveedor.value.trim(),
+    vence: f.vence.value || '',
     creado: antes?.creado || new Date().toISOString(),
   };
-  const dif = prod.stock - (antes?.stock || 0);
+  const dif = redondear3(prod.stock - (antes?.stock || 0));
   const mov = dif ? { tipo: antes ? 'ajuste' : 'entrada', cantidad: dif, precio: prod.precio, costo: prod.costo } : null;
   await guardarProducto(prod, mov);
   $('#ficha').close();
   avisar(antes ? 'Cambios guardados' : 'Producto registrado');
   if (fichaOpciones.luegoAlCarrito) { irA('vender'); agregarAlCarrito(prod); }
-  pintarProductos();
+  refrescar();
 }
 
 async function borrarProducto() {
   if (!fichaActual || !confirm(`¿Borrar «${fichaActual.nombre}»? Las ventas pasadas se conservan.`)) return;
-  await tx(['productos'], 'readwrite', (t) => t.objectStore('productos').delete(fichaActual.codigo));
+  await borrar('productos', fichaActual.codigo);
   $('#ficha').close();
   avisar('Producto borrado');
-  pintarProductos();
+  refrescar();
 }
 
 let detalleActual = null;
 function abrirDetalle(p) {
   detalleActual = p;
+  const d = diasParaVencer(p);
   $('#detalle-nombre').textContent = p.nombre;
-  $('#detalle-info').textContent = `${soles(p.precio)}${p.costo ? ' · costó ' + soles(p.costo) : ''}${p.categoria ? ' · ' + p.categoria : ''}`;
-  $('#detalle-stock').textContent = p.stock;
+  $('#detalle-info').textContent = [
+    soles(p.precio) + (p.unidad === 'kg' ? ' el kilo' : ''),
+    p.costo ? 'costó ' + soles(p.costo) : '',
+    p.costo ? `ganas ${soles(p.precio - p.costo)} (${Math.round(((p.precio - p.costo) / p.precio) * 100)} %)` : '',
+    p.proveedor ? 'proveedor: ' + p.proveedor : '',
+    d === null ? '' : d < 0 ? 'VENCIDO' : `vence en ${d} días`,
+  ].filter(Boolean).join(' · ');
+  $('#detalle-stock').textContent = cantTxt(p.stock, p.unidad);
+  $('#detalle-cant-label').textContent = p.unidad === 'kg' ? '¿Cuántos kilos llegaron?' : '¿Cuántos llegaron?';
   $('#detalle-cant').value = 1;
+  $('#detalle-costo').value = '';
   $('#detalle').showModal();
 }
 
 async function registrarEntrada() {
-  const n = ent($('#detalle-cant').value);
+  const n = redondear3(num($('#detalle-cant').value));
   if (n <= 0) return avisar('Pon cuántos llegaron');
   const p = await obtener('productos', detalleActual.codigo);
-  p.stock = (p.stock || 0) + n;
+  p.stock = redondear3((p.stock || 0) + n);
+  const costo = num($('#detalle-costo').value);
+  if (costo > 0) p.costo = redondear(costo);
   await guardarProducto(p, { tipo: 'entrada', cantidad: n, precio: p.precio, costo: p.costo });
   $('#detalle').close();
   pitido();
-  avisar(`+${n} ${p.nombre}. Ahora hay ${p.stock}.`);
-  pintarProductos();
+  avisar(`+${cantTxt(n, p.unidad)} ${p.nombre}. Ahora hay ${cantTxt(p.stock, p.unidad)}.`);
+  refrescar();
+}
+
+// ---------- Fiado ----------
+async function deudas() {
+  const [cs, vs, as] = await Promise.all([obtenerTodos('clientes'), obtenerTodos('ventas'), obtenerTodos('abonos')]);
+  const deuda = Object.fromEntries(cs.map((c) => [c.id, 0]));
+  for (const v of vs) if (v.pago === 'fiado' && !v.anulada && v.clienteId in deuda) deuda[v.clienteId] += v.total;
+  for (const a of as) if (a.clienteId in deuda) deuda[a.clienteId] -= a.monto;
+  return { cs, vs, as, deuda };
+}
+
+async function pintarClientes() {
+  const { cs, deuda } = await deudas();
+  const q = sinTildes($('#buscar-cliente').value.trim());
+  const lista = cs.filter((c) => !q || sinTildes(c.nombre).includes(q))
+    .sort((a, b) => deuda[b.id] - deuda[a.id] || a.nombre.localeCompare(b.nombre, 'es'));
+  const total = Object.values(deuda).reduce((s, d) => s + Math.max(d, 0), 0);
+  const conDeuda = cs.filter((c) => deuda[c.id] > 0.004).length;
+  $('#f-total').textContent = soles(total);
+  $('#f-n').textContent = conDeuda ? `${conDeuda} cliente${conDeuda === 1 ? '' : 's'} con deuda` : 'Nadie te debe 👍';
+  $('#clientes-vacio').hidden = cs.length > 0;
+  $('#lista-clientes').innerHTML = lista.map((c) => `
+    <li class="producto" data-cliente="${c.id}" tabindex="0" role="button">
+      <div class="nombre"><b>${esc(c.nombre)}</b><small>${esc(c.nota || c.telefono || '')}</small></div>
+      <span class="stock ${deuda[c.id] > 0.004 ? 'bajo' : ''}">${soles(Math.max(deuda[c.id], 0))}</span>
+    </li>`).join('');
+}
+
+let clienteActual = null;
+async function abrirCliente(id) {
+  const { cs, vs, as, deuda } = await deudas();
+  clienteActual = cs.find((c) => c.id === id);
+  if (!clienteActual) return;
+  clienteActual.deuda = redondear(deuda[id]);
+  $('#cliente-nombre').textContent = clienteActual.nombre;
+  $('#cliente-deuda').textContent = soles(Math.max(clienteActual.deuda, 0));
+  $('#abono-monto').value = '';
+  $('#boton-recordar').hidden = clienteActual.deuda <= 0;
+  const movs = [
+    ...vs.filter((v) => v.pago === 'fiado' && v.clienteId === id).map((v) => ({ fecha: v.fecha, txt: v.items.map((i) => i.nombre).join(', '), monto: v.total, anulada: v.anulada })),
+    ...as.filter((a) => a.clienteId === id).map((a) => ({ fecha: a.fecha, txt: `Pagó (${PAGO[a.metodo] || a.metodo})`, monto: -a.monto, abonoId: a.id })),
+  ].sort((a, b) => b.fecha.localeCompare(a.fecha));
+  $('#cliente-movs').innerHTML = movs.length ? movs.map((m) => `
+    <li${m.anulada ? ' class="anulada"' : ''}><span class="nombre">${esc(m.txt)}<br><small>${fechaCorta(m.fecha)} ${hora(m.fecha)}${m.anulada ? ' · anulada' : ''}</small></span>
+    <b class="${m.monto < 0 ? 'verde' : ''}">${m.monto < 0 ? '− ' + soles(-m.monto) : soles(m.monto)}</b>
+    ${m.abonoId ? `<button class="mini" data-borrar-abono="${m.abonoId}" aria-label="Borrar este pago">✕</button>` : ''}</li>`).join('')
+    : '<li>Sin movimientos</li>';
+  if (!$('#cliente').open) $('#cliente').showModal();
+}
+
+async function registrarAbono(todo = false) {
+  if (!clienteActual) return;
+  const monto = todo ? clienteActual.deuda : redondear(num($('#abono-monto').value));
+  if (monto <= 0) return avisar(todo ? 'No tiene deuda' : 'Pon cuánto te pagó');
+  await poner('abonos', { clienteId: clienteActual.id, monto, metodo: $('#abono-metodo').value, fecha: new Date().toISOString() });
+  pitido();
+  avisar(`${clienteActual.nombre} pagó ${soles(monto)}`);
+  await abrirCliente(clienteActual.id);
+  refrescar();
+}
+
+function recordarCliente() {
+  const c = clienteActual;
+  if (!c) return;
+  abrirWhatsApp(`Hola ${c.nombre.split(' ')[0]}, te saluda ${nombreBodega()}. Te recuerdo que tienes una cuenta pendiente de ${soles(c.deuda)}. ¡Gracias!`, c.telefono);
+}
+
+let clienteEditando = null;
+function abrirFichaCliente(c = null) {
+  clienteEditando = c;
+  const f = $('#form-cliente');
+  $('#fc-titulo').textContent = c ? 'Editar cliente' : 'Nuevo cliente';
+  f.nombre.value = c?.nombre || '';
+  f.telefono.value = c?.telefono || '';
+  f.nota.value = c?.nota || '';
+  $('#ficha-cliente').showModal();
+  f.nombre.focus();
+}
+
+async function guardarCliente(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (!f.reportValidity()) return;
+  const nombre = f.nombre.value.trim();
+  const otro = await buscarClientePorNombre(nombre);
+  if (otro && otro.id !== clienteEditando?.id) return avisar('Ya hay un cliente con ese nombre');
+  const c = { ...(clienteEditando || { creado: new Date().toISOString() }), nombre, telefono: f.telefono.value.trim(), nota: f.nota.value.trim() };
+  delete c.deuda;
+  c.id = await poner('clientes', c);
+  $('#ficha-cliente').close();
+  avisar('Cliente guardado');
+  if ($('#cliente').open) await abrirCliente(c.id);
+  refrescar();
+}
+
+// ---------- Gastos ----------
+async function guardarGasto(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (!f.reportValidity()) return;
+  await poner('gastos', { monto: redondear(num(f.monto.value)), concepto: f.concepto.value, nota: f.nota.value.trim(), caja: f.caja.checked, fecha: new Date().toISOString() });
+  $('#gasto').close();
+  avisar('Gasto guardado');
+  refrescar();
 }
 
 // ---------- Resumen ----------
-async function pintarResumen() {
-  const [ps, ventas, movs] = await Promise.all([obtenerTodos('productos'), obtenerTodos('ventas'), obtenerTodos('movimientos')]);
-  const hoy = diaLocal(new Date());
-  const dias = [...Array(7)].map((_, i) => { const d = new Date(); d.setDate(d.getDate() - 6 + i); return diaLocal(d); });
-  const porDia = Object.fromEntries(dias.map((d) => [d, 0]));
-  let ganHoy = 0, nHoy = 0;
-  const top = {};
-  for (const v of ventas) {
-    const d = diaLocal(v.fecha);
-    if (d in porDia) {
-      porDia[d] += v.total;
-      for (const it of v.items) top[it.nombre] = (top[it.nombre] || 0) + it.cant;
-    }
-    if (d === hoy) { nHoy++; for (const it of v.items) ganHoy += (it.precio - (it.costo || 0)) * it.cant; }
-  }
-  $('#r-hoy').textContent = soles(porDia[hoy]);
-  $('#r-hoy-n').textContent = `${nHoy} venta${nHoy === 1 ? '' : 's'}`;
-  $('#r-ganancia').textContent = soles(ganHoy);
-  $('#r-semana').textContent = soles(Object.values(porDia).reduce((a, b) => a + b, 0));
-  const valor = ps.reduce((s, p) => s + Math.max(p.stock, 0) * (p.costo || p.precio), 0);
-  $('#r-valor').textContent = soles(valor);
-  $('#r-valor-n').textContent = `${ps.length} productos`;
+let periodo = 'hoy';
 
+function rangoPeriodo() {
+  const hoy = new Date();
+  const desde = new Date(hoy);
+  if (periodo === 'semana') desde.setDate(hoy.getDate() - 6);
+  if (periodo === 'mes') desde.setDate(1);
+  return diaLocal(desde);
+}
+
+async function pintarResumen() {
+  const [ps, ventasT, gastosT, abonosT] = await Promise.all([obtenerTodos('productos'), obtenerTodos('ventas'), obtenerTodos('gastos'), obtenerTodos('abonos')]);
+  const hoy = hoyLocal();
+  const desde = rangoPeriodo();
+  const enRango = (f) => { const d = diaLocal(f); return d >= desde && d <= hoy; };
+  const ventas = ventasT.filter((v) => !v.anulada && enRango(v.fecha));
+  const gastos = gastosT.filter((g) => enRango(g.fecha));
+  const vendido = ventas.reduce((s, v) => s + v.total, 0);
+  const ganancia = ventas.reduce((s, v) => s + v.items.reduce((a, it) => a + (it.precio - (it.costo || 0)) * it.cant, 0), 0);
+  const gastado = gastos.reduce((s, g) => s + g.monto, 0);
+  $('#r-vendido').textContent = soles(vendido);
+  $('#r-n').textContent = `${ventas.length} venta${ventas.length === 1 ? '' : 's'}`;
+  $('#r-ganancia').textContent = soles(ganancia);
+  $('#r-gastos').textContent = soles(gastado);
+  $('#r-gastos-n').textContent = `${gastos.length} gasto${gastos.length === 1 ? '' : 's'}`;
+  $('#r-neto').textContent = soles(ganancia - gastado);
+  $('#r-neto').classList.toggle('rojo', ganancia - gastado < 0);
+
+  // Caja de hoy (siempre hoy, sin importar el periodo elegido)
+  const vHoy = ventasT.filter((v) => !v.anulada && diaLocal(v.fecha) === hoy);
+  const suma = (arr) => arr.reduce((s, v) => s + v.total, 0);
+  const porPago = (m) => suma(vHoy.filter((v) => (v.pago || 'efectivo') === m));
+  const abonosEf = abonosT.filter((a) => diaLocal(a.fecha) === hoy && a.metodo === 'efectivo').reduce((s, a) => s + a.monto, 0);
+  const gastosCaja = gastosT.filter((g) => diaLocal(g.fecha) === hoy && g.caja !== false).reduce((s, g) => s + g.monto, 0);
+  const inicial = num(localStorage.getItem('caja-' + hoy));
+  if (document.activeElement !== $('#caja-inicial')) $('#caja-inicial').value = inicial ? inicial.toFixed(2) : '';
+  $('#c-efectivo').textContent = soles(porPago('efectivo'));
+  $('#c-abonos').textContent = soles(abonosEf);
+  $('#c-gastos').textContent = '− ' + soles(gastosCaja);
+  $('#c-cajon').textContent = soles(inicial + porPago('efectivo') + abonosEf - gastosCaja);
+  $('#c-yape').textContent = soles(porPago('yape'));
+  $('#c-plin').textContent = soles(porPago('plin'));
+  $('#c-fiado').textContent = soles(porPago('fiado'));
+
+  // Gráfico: 7 últimos días (o días del mes)
+  const nDias = periodo === 'mes' ? new Date().getDate() : 7;
+  const dias = [...Array(nDias)].map((_, i) => { const d = new Date(); d.setDate(d.getDate() - (nDias - 1) + i); return diaLocal(d); });
+  const porDia = Object.fromEntries(dias.map((d) => [d, 0]));
+  for (const v of ventasT) if (!v.anulada && diaLocal(v.fecha) in porDia) porDia[diaLocal(v.fecha)] += v.total;
   const max = Math.max(...Object.values(porDia), 1);
-  const nombreDia = (d) => new Date(d + 'T12:00').toLocaleDateString('es-PE', { weekday: 'short' }).replace('.', '');
+  const etiqueta = (d) => (nDias > 7 ? String(+d.slice(8)) : new Date(d + 'T12:00').toLocaleDateString('es-PE', { weekday: 'short' }).replace('.', ''));
   $('#grafico').innerHTML = dias.map((d) => `
     <div class="col ${d === hoy ? 'hoy' : ''}">
-      <span class="valor">${porDia[d] ? Math.round(porDia[d]) : ''}</span>
+      <span class="valor">${porDia[d] && nDias <= 7 ? Math.round(porDia[d]) : ''}</span>
       <div class="barra-g" style="height:${(porDia[d] / max) * 80}%"></div>
-      <span>${nombreDia(d)}</span>
+      <span>${etiqueta(d)}</span>
     </div>`).join('');
-  $('#grafico').setAttribute('aria-label', 'Ventas por día: ' + dias.map((d) => `${nombreDia(d)} ${soles(porDia[d])}`).join(', '));
+  $('#grafico').setAttribute('aria-label', 'Ventas por día: ' + dias.map((d) => `${d} ${soles(porDia[d])}`).join(', '));
+
+  // Ventas del periodo (incluye anuladas, tachadas)
+  const lista = ventasT.filter((v) => enRango(v.fecha)).sort((a, b) => b.id - a.id);
+  $('#h-titulo').textContent = `(${lista.length})`;
+  $('#r-ventas').innerHTML = lista.length ? lista.slice(0, 60).map((v) => `
+    <li class="producto${v.anulada ? ' anulada' : ''}" data-venta="${v.id}" tabindex="0" role="button">
+      <span class="nombre">${esc(v.items.map((i) => i.nombre).join(', '))}<br><small>${periodo === 'hoy' ? '' : fechaCorta(v.fecha) + ' '}${hora(v.fecha)} · ${PAGO[v.pago || 'efectivo']}${v.clienteNombre ? ' · ' + esc(v.clienteNombre) : ''}${v.anulada ? ' · anulada' : ''}</small></span>
+      <b>${soles(v.total)}</b></li>`).join('') : '<li>Sin ventas en este periodo</li>';
+
+  $('#r-lista-gastos').innerHTML = gastos.length ? gastos.sort((a, b) => b.id - a.id).map((g) => `
+    <li><span class="nombre">${esc(g.concepto)}${g.nota ? ' · ' + esc(g.nota) : ''}<br><small>${fechaCorta(g.fecha)} ${hora(g.fecha)}</small></span>
+    <b>${soles(g.monto)}</b><button class="mini" data-borrar-gasto="${g.id}" aria-label="Borrar gasto">✕</button></li>`).join('') : '<li>Sin gastos en este periodo</li>';
 
   const bajos = ps.filter((p) => nivel(p)).sort((a, b) => a.stock - b.stock);
   $('#r-bajos').innerHTML = bajos.length
-    ? bajos.map((p) => `<li><span class="nombre">${esc(p.nombre)}</span><span class="stock ${nivel(p)}">${p.stock}</span></li>`).join('')
+    ? bajos.map((p) => `<li><span class="nombre">${esc(p.nombre)}${p.proveedor ? '<br><small>' + esc(p.proveedor) + '</small>' : ''}</span><span class="stock ${nivel(p)}">${cantTxt(p.stock, p.unidad)}</span></li>`).join('')
     : '<li>Todo con stock suficiente 👍</li>';
+  $('#boton-compras').hidden = bajos.length === 0;
 
-  const topL = Object.entries(top).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const vence = ps.map((p) => ({ p, d: diasParaVencer(p) })).filter((x) => x.d !== null && x.d <= 15).sort((a, b) => a.d - b.d);
+  $('#r-vence').innerHTML = vence.length
+    ? vence.map(({ p, d }) => `<li><span class="nombre">${esc(p.nombre)}<br><small>${new Date(p.vence + 'T12:00').toLocaleDateString('es-PE')}</small></span><b class="${d <= 7 ? 'rojo' : ''}">${d < 0 ? 'vencido' : d === 0 ? 'vence hoy' : `en ${d} d`}</b></li>`).join('')
+    : '<li>Nada por vencer en 15 días</li>';
+
+  const top = {};
+  for (const v of ventas) for (const it of v.items) {
+    top[it.nombre] ||= { cant: 0, monto: 0, unidad: it.unidad };
+    top[it.nombre].cant += it.cant; top[it.nombre].monto += it.precio * it.cant;
+  }
+  const topL = Object.entries(top).sort((a, b) => b[1].monto - a[1].monto).slice(0, 8);
   $('#r-top').innerHTML = topL.length
-    ? topL.map(([n, c], i) => `<li><span class="nombre">${i + 1}. ${esc(n)}</span><b>${c}</b></li>`).join('')
-    : '<li>Aún no hay ventas esta semana</li>';
+    ? topL.map(([n, x], i) => `<li><span class="nombre">${i + 1}. ${esc(n)}<br><small>${cantTxt(x.cant, x.unidad)} vendidos</small></span><b>${soles(x.monto)}</b></li>`).join('')
+    : '<li>Aún no hay ventas en este periodo</li>';
+}
 
-  const TIPO = { venta: 'Vendido', entrada: 'Llegó', ajuste: 'Ajuste' };
-  const ult = movs.sort((a, b) => b.id - a.id).slice(0, 12);
-  $('#r-movs').innerHTML = ult.length
-    ? ult.map((m) => `<li><span class="nombre">${esc(m.nombre)}<br><small>${TIPO[m.tipo] || m.tipo} · ${new Date(m.fecha).toLocaleString('es-PE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><b>${m.cantidad > 0 ? '+' : ''}${m.cantidad}</b></li>`).join('')
-    : '<li>Sin movimientos todavía</li>';
+async function enviarListaCompras() {
+  const ps = (await obtenerTodos('productos')).filter((p) => nivel(p));
+  const grupos = {};
+  for (const p of ps) (grupos[p.proveedor || 'Sin proveedor'] ||= []).push(p);
+  const texto = `Lista de compras — ${nombreBodega()} (${new Date().toLocaleDateString('es-PE')})\n` +
+    Object.entries(grupos).map(([prov, arr]) => `\n*${prov}*\n` + arr.map((p) => `• ${p.nombre} (quedan ${cantTxt(p.stock, p.unidad)})`).join('\n')).join('\n');
+  abrirWhatsApp(texto);
+}
+
+let ventaActual = null;
+async function abrirVenta(id) {
+  const v = await obtener('ventas', id);
+  if (!v) return;
+  ventaActual = v;
+  $('#venta-titulo').textContent = `Venta de las ${hora(v.fecha)}`;
+  $('#venta-info').textContent = [new Date(v.fecha).toLocaleDateString('es-PE', { dateStyle: 'full' }), PAGO[v.pago || 'efectivo'],
+    v.clienteNombre ? 'fiado a ' + v.clienteNombre : '', v.recibido ? `pagó con ${soles(v.recibido)}, vuelto ${soles(v.vuelto)}` : '',
+    v.anulada ? 'ANULADA' : ''].filter(Boolean).join(' · ');
+  $('#venta-items').innerHTML = v.items.map((i) => `<li><span class="nombre">${esc(i.nombre)}<br><small>${cantTxt(i.cant, i.unidad)} × ${soles(i.precio)}</small></span><b>${soles(i.cant * i.precio)}</b></li>`).join('');
+  $('#venta-total').textContent = soles(v.total);
+  $('#boton-anular').hidden = !!v.anulada;
+  $('#venta').showModal();
+}
+
+// ---------- Etiquetas QR ----------
+async function abrirEtiquetas() {
+  const ps = (await obtenerTodos('productos')).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  if (!ps.length) return avisar('Primero registra productos');
+  $('#et-lista').innerHTML = ps.map((p) => `
+    <li><label><input type="checkbox" value="${esc(p.codigo)}" ${p.codigo.startsWith('BOD-') ? 'checked' : ''}>
+    <span class="nombre">${esc(p.nombre)}<br><small>${soles(p.precio)}${p.unidad === 'kg' ? '/kg' : ''}${p.codigo.startsWith('BOD-') ? ' · sin código' : ''}</small></span></label></li>`).join('');
+  $('#etiquetas').showModal();
+}
+
+async function imprimirEtiquetas() {
+  const marcados = $$('#et-lista input:checked').map((i) => i.value);
+  if (!marcados.length) return avisar('Marca al menos un producto');
+  const ps = await obtenerTodos('productos');
+  const sel = marcados.map((c) => ps.find((p) => p.codigo === c)).filter(Boolean);
+  $('#zona-impresion').innerHTML = `<div class="hoja-etiquetas">${sel.map((p) => {
+    const q = qrcode(0, 'M');
+    q.addData(p.codigo);
+    q.make();
+    return `<div class="etiqueta">${q.createSvgTag({ cellSize: 3, margin: 2, scalable: true })}
+      <div><b>${esc(p.nombre)}</b><span class="precio">${soles(p.precio)}${p.unidad === 'kg' ? ' el kg' : ''}</span><small>${esc(nombreBodega() === 'la bodega' ? '' : nombreBodega())}</small></div></div>`;
+  }).join('')}</div>`;
+  $('#etiquetas').close();
+  setTimeout(() => window.print(), 100);
 }
 
 // ---------- Respaldo y exportación ----------
@@ -431,42 +777,49 @@ const csv = (filas) => '﻿' + filas.map((f) => f.map((c) => {
 }).join(',')).join('\r\n');
 
 async function respaldo() {
-  const datos = { app: 'mi-bodega', version: 1, fecha: new Date().toISOString(),
-    productos: await obtenerTodos('productos'), ventas: await obtenerTodos('ventas'), movimientos: await obtenerTodos('movimientos') };
-  descargar(`bodega-copia-${diaLocal(new Date())}.json`, JSON.stringify(datos), 'application/json');
+  const datos = { app: 'mi-bodega', version: 2, fecha: new Date().toISOString(), ajustes: ajustes() };
+  for (const s of STORES) datos[s] = await obtenerTodos(s);
+  descargar(`bodega-copia-${hoyLocal()}.json`, JSON.stringify(datos), 'application/json');
   localStorage.setItem('ultimoRespaldo', datos.fecha);
   pintarInfo();
 }
 
 async function exportarProductos() {
   const ps = await obtenerTodos('productos');
-  const filas = [['Código', 'Nombre', 'Categoría', 'Precio', 'Costo', 'Stock', 'Mínimo']]
-    .concat(ps.map((p) => [p.codigo, p.nombre, p.categoria, p.precio.toFixed(2), (p.costo || 0).toFixed(2), p.stock, p.minimo]));
-  descargar(`productos-${diaLocal(new Date())}.csv`, csv(filas), 'text/csv');
+  const filas = [['Código', 'Nombre', 'Categoría', 'Proveedor', 'Unidad', 'Precio', 'Costo', 'Stock', 'Mínimo', 'Vence']]
+    .concat(ps.map((p) => [p.codigo, p.nombre, p.categoria, p.proveedor, p.unidad === 'kg' ? 'kg' : 'unidad', p.precio.toFixed(2), (p.costo || 0).toFixed(2), p.stock, p.minimo, p.vence]));
+  descargar(`productos-${hoyLocal()}.csv`, csv(filas), 'text/csv');
 }
 
 async function exportarVentas() {
   const vs = await obtenerTodos('ventas');
-  const filas = [['Venta', 'Fecha', 'Hora', 'Producto', 'Cantidad', 'Precio', 'Subtotal']];
+  const filas = [['Venta', 'Fecha', 'Hora', 'Pago', 'Cliente', 'Producto', 'Cantidad', 'Precio', 'Subtotal', 'Costo', 'Anulada']];
   for (const v of vs) for (const it of v.items) {
-    const d = new Date(v.fecha);
-    filas.push([v.id, diaLocal(d), d.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }), it.nombre, it.cant, it.precio.toFixed(2), (it.precio * it.cant).toFixed(2)]);
+    filas.push([v.id, diaLocal(v.fecha), hora(v.fecha), PAGO[v.pago || 'efectivo'], v.clienteNombre || '', it.nombre, it.cant, it.precio.toFixed(2), (it.precio * it.cant).toFixed(2), ((it.costo || 0) * it.cant).toFixed(2), v.anulada ? 'sí' : '']);
   }
-  descargar(`ventas-${diaLocal(new Date())}.csv`, csv(filas), 'text/csv');
+  descargar(`ventas-${hoyLocal()}.csv`, csv(filas), 'text/csv');
+}
+
+async function exportarFiado() {
+  const { cs, deuda } = await deudas();
+  const filas = [['Cliente', 'Celular', 'Nota', 'Debe']].concat(cs.map((c) => [c.nombre, c.telefono, c.nota, redondear(Math.max(deuda[c.id], 0)).toFixed(2)]));
+  descargar(`fiado-${hoyLocal()}.csv`, csv(filas), 'text/csv');
 }
 
 async function restaurar(archivo) {
   try {
     const d = JSON.parse(await archivo.text());
     if (d.app !== 'mi-bodega' || !Array.isArray(d.productos)) throw new Error('formato');
-    if (!confirm(`Esta copia tiene ${d.productos.length} productos y ${d.ventas?.length || 0} ventas (${new Date(d.fecha).toLocaleString('es-PE')}). Reemplazará lo que hay ahora en el celular. ¿Seguir?`)) return;
-    await tx(['productos', 'ventas', 'movimientos'], 'readwrite', (t) => {
-      for (const s of ['productos', 'ventas', 'movimientos']) {
+    if (!confirm(`Esta copia tiene ${d.productos.length} productos, ${d.ventas?.length || 0} ventas y ${d.clientes?.length || 0} clientes (${new Date(d.fecha).toLocaleString('es-PE')}). Reemplazará lo que hay ahora en el celular. ¿Seguir?`)) return;
+    await tx(STORES, 'readwrite', (t) => {
+      for (const s of STORES) {
         const st = t.objectStore(s);
         st.clear();
         for (const x of d[s] || []) st.put(x);
       }
     });
+    if (d.ajustes) localStorage.setItem('ajustes', JSON.stringify(d.ajustes));
+    aplicarAjustes();
     avisar('Copia recuperada');
     irA('productos');
   } catch {
@@ -476,9 +829,21 @@ async function restaurar(archivo) {
 
 async function pintarInfo() {
   const u = localStorage.getItem('ultimoRespaldo');
+  const dias = u ? Math.floor((Date.now() - new Date(u)) / 86400000) : null;
+  const hayDatos = (await obtenerTodos('ventas')).length > 0;
+  $('#aviso-copia').hidden = !(hayDatos && (dias === null || dias >= 7));
+  $('#aviso-copia').textContent = dias === null ? 'Todavía no has guardado ninguna copia.' : `Tu última copia es de hace ${dias} días.`;
   const persist = await navigator.storage?.persisted?.();
-  $('#info-almacen').textContent = (u ? `Última copia: ${new Date(u).toLocaleString('es-PE')}. ` : 'Aún no has descargado una copia. ')
+  $('#info-almacen').textContent = (u ? `Última copia: ${new Date(u).toLocaleString('es-PE')}. ` : '')
     + (persist ? 'El celular no borrará estos datos por falta de espacio.' : '');
+}
+
+function aplicarAjustes() {
+  const a = ajustes();
+  document.documentElement.classList.toggle('letra-grande', !!a.letraGrande);
+  $('#letra-grande').checked = !!a.letraGrande;
+  $('#sonido').checked = a.sonido !== false;
+  $('#nombre-bodega').value = a.nombre || '';
 }
 
 // ---------- Búsqueda en venta ----------
@@ -486,90 +851,10 @@ async function sugerirVenta() {
   const q = sinTildes($('#buscar-venta').value.trim());
   const ul = $('#sugerencias-venta');
   if (q.length < 2) { ul.innerHTML = ''; return; }
-  const ps = (await obtenerTodos('productos')).filter((p) => sinTildes(p.nombre).includes(q)).slice(0, 6);
+  const ps = (await obtenerTodos('productos')).filter((p) => sinTildes(`${p.nombre} ${p.codigo}`).includes(q)).slice(0, 6);
   ul.innerHTML = ps.length
-    ? ps.map((p) => `<li><button data-agregar="${esc(p.codigo)}"><span>${esc(p.nombre)}</span><b>${soles(p.precio)}</b></button></li>`).join('')
+    ? ps.map((p) => `<li><button data-agregar="${esc(p.codigo)}"><span>${esc(p.nombre)}</span><b>${soles(p.precio)}${p.unidad === 'kg' ? '/kg' : ''}</b></button></li>`).join('')
     : '<li class="pequeno" style="padding:8px">No encontrado. Regístralo en «Productos».</li>';
-}
-
-// ---------- Eventos ----------
-function eventos() {
-  document.querySelector('.nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) irA(b.dataset.vista); });
-
-  document.addEventListener('click', async (e) => {
-    const b = e.target.closest('[data-accion]');
-    if (!b) return;
-    const acciones = {
-      'escanear-venta': () => abrirEscaner('venta'),
-      'escanear-producto': () => abrirEscaner('producto'),
-      'cerrar-escaner': cerrarEscaner,
-      'nuevo-sin-codigo': () => abrirFormulario({ codigo: 'BOD-' + Date.now().toString(36).toUpperCase() }),
-      'cerrar-ficha': () => $('#ficha').close(),
-      'borrar-producto': borrarProducto,
-      'cerrar-detalle': () => $('#detalle').close(),
-      'entrada': registrarEntrada,
-      'editar': () => { $('#detalle').close(); abrirFormulario(detalleActual); },
-      'cobrar': cobrar,
-      'vaciar-carrito': () => { if (confirm('¿Cancelar esta venta?')) { carrito = []; pintarCarrito(); } },
-      'respaldo': respaldo,
-      'instalar': instalar,
-      'no-instalar': () => { localStorage.setItem('noInstalar', '1'); $('#instalar').hidden = true; },
-      'exportar-productos': exportarProductos,
-      'exportar-ventas': exportarVentas,
-    };
-    acciones[b.dataset.accion]?.();
-  });
-
-  $('#carrito').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-cant]');
-    if (!b) return;
-    const it = carrito[+b.dataset.i];
-    it.cant += +b.dataset.cant;
-    if (it.cant <= 0) carrito.splice(+b.dataset.i, 1);
-    pintarCarrito();
-  });
-
-  $('#buscar-venta').addEventListener('input', sugerirVenta);
-  $('#sugerencias-venta').addEventListener('click', async (e) => {
-    const b = e.target.closest('[data-agregar]');
-    if (!b) return;
-    agregarAlCarrito(await obtener('productos', b.dataset.agregar));
-    $('#buscar-venta').value = '';
-    $('#sugerencias-venta').innerHTML = '';
-  });
-
-  $('#buscar-producto').addEventListener('input', pintarProductos);
-  document.querySelector('.filtros').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-filtro]');
-    if (!b) return;
-    filtro = b.dataset.filtro;
-    document.querySelectorAll('.filtros button').forEach((x) => x.setAttribute('aria-checked', x === b));
-    pintarProductos();
-  });
-  const abrirDesdeLista = async (e) => {
-    const li = e.target.closest('[data-codigo]');
-    if (li) abrirDetalle(await obtener('productos', li.dataset.codigo));
-  };
-  $('#lista-productos').addEventListener('click', abrirDesdeLista);
-  $('#lista-productos').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); abrirDesdeLista(e); } });
-
-  $('#form-producto').addEventListener('submit', guardarFormulario);
-  $('#form-manual').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const c = $('#codigo-manual').value.trim();
-    $('#codigo-manual').value = '';
-    ultimo = { codigo: '', t: 0 };
-    alLeer(c);
-  });
-  $('#escaner').addEventListener('cancel', (e) => { e.preventDefault(); cerrarEscaner(); });
-  document.querySelectorAll('[data-paso]').forEach((b) => b.addEventListener('click', () => {
-    const i = $('#detalle-cant');
-    i.value = Math.max(1, ent(i.value) + +b.dataset.paso);
-  }));
-  $('#archivo-restaurar').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) restaurar(f); e.target.value = ''; });
-
-  const red = () => { $('#estado-red').hidden = navigator.onLine; };
-  addEventListener('online', red); addEventListener('offline', red); red();
 }
 
 // ---------- Instalar en la pantalla de inicio ----------
@@ -577,9 +862,8 @@ let avisoInstalar = null;
 function prepararInstalacion() {
   const instalada = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   if (instalada || localStorage.getItem('noInstalar')) return;
-  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
-  if (ios) {
-    $('#instalar-texto').textContent = 'Toca el botón Compartir (el cuadrito con la flecha ⬆) y luego «Agregar a inicio».';
+  if (/iphone|ipad|ipod/i.test(navigator.userAgent)) {
+    $('#instalar-texto').textContent = 'Toca el botón Compartir (el cuadrito con la flecha) y luego «Agregar a inicio».';
     $('#boton-instalar').hidden = true;
     $('#instalar').hidden = false;
   }
@@ -600,13 +884,169 @@ async function instalar() {
   $('#instalar').hidden = true;
 }
 
+// ---------- Eventos ----------
+function eventos() {
+  $('.nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) irA(b.dataset.vista); });
+
+  const acciones = {
+    'escanear-venta': () => abrirEscaner('venta'),
+    'escanear-producto': () => abrirEscaner('producto'),
+    'cerrar-escaner': cerrarEscaner,
+    'linterna': alternarLinterna,
+    'nuevo-sin-codigo': () => abrirFormulario({ codigo: 'BOD-' + Date.now().toString(36).toUpperCase() }),
+    'cerrar-ficha': () => $('#ficha').close(),
+    'borrar-producto': borrarProducto,
+    'cerrar-detalle': () => $('#detalle').close(),
+    'entrada': registrarEntrada,
+    'editar': () => { $('#detalle').close(); abrirFormulario(detalleActual); },
+    'abrir-cobro': abrirCobro,
+    'cerrar-cobro': () => $('#cobro').close(),
+    'confirmar-cobro': confirmarCobro,
+    'vaciar-carrito': () => { if (confirm('¿Cancelar esta venta?')) { carrito = []; pintarCarrito(); } },
+    'nuevo-cliente': () => abrirFichaCliente(),
+    'editar-cliente': () => abrirFichaCliente(clienteActual),
+    'cerrar-ficha-cliente': () => $('#ficha-cliente').close(),
+    'cerrar-cliente': () => $('#cliente').close(),
+    'registrar-abono': () => registrarAbono(false),
+    'abono-todo': () => registrarAbono(true),
+    'recordar-cliente': recordarCliente,
+    'nuevo-gasto': () => { $('#form-gasto').reset(); $('#gasto').showModal(); $('#form-gasto').monto.focus(); },
+    'cerrar-gasto': () => $('#gasto').close(),
+    'cerrar-venta': () => $('#venta').close(),
+    'anular-venta': async () => {
+      if (!ventaActual || !confirm(`¿Anular esta venta de ${soles(ventaActual.total)}? Los productos vuelven al stock.`)) return;
+      await anularVenta(ventaActual.id);
+      $('#venta').close();
+      avisar('Venta anulada');
+      refrescar();
+    },
+    'lista-compras': enviarListaCompras,
+    'abrir-etiquetas': abrirEtiquetas,
+    'cerrar-etiquetas': () => $('#etiquetas').close(),
+    'et-sin-codigo': () => $$('#et-lista input').forEach((i) => { i.checked = i.value.startsWith('BOD-'); }),
+    'et-ninguno': () => $$('#et-lista input').forEach((i) => { i.checked = false; }),
+    'imprimir-etiquetas': imprimirEtiquetas,
+    'respaldo': respaldo,
+    'exportar-productos': exportarProductos,
+    'exportar-ventas': exportarVentas,
+    'exportar-fiado': exportarFiado,
+    'instalar': instalar,
+    'no-instalar': () => { localStorage.setItem('noInstalar', '1'); $('#instalar').hidden = true; },
+  };
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-accion]');
+    if (b) return acciones[b.dataset.accion]?.();
+    const g = e.target.closest('[data-borrar-gasto]');
+    if (g && confirm('¿Borrar este gasto?')) { await borrar('gastos', +g.dataset.borrarGasto); refrescar(); return; }
+    const a = e.target.closest('[data-borrar-abono]');
+    if (a && confirm('¿Borrar este pago? La deuda vuelve a subir.')) { await borrar('abonos', +a.dataset.borrarAbono); await abrirCliente(clienteActual.id); refrescar(); }
+  });
+
+  // Carrito: botones − / + y cantidad escrita a mano
+  $('#carrito').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cant]');
+    if (!b) return;
+    const it = carrito[+b.dataset.i];
+    it.cant = redondear3(it.cant + +b.dataset.cant * (it.unidad === 'kg' ? 0.25 : 1));
+    if (it.cant <= 0) carrito.splice(+b.dataset.i, 1);
+    pintarCarrito();
+  });
+  $('#carrito').addEventListener('change', (e) => {
+    const inp = e.target.closest('input[data-i]');
+    if (!inp) return;
+    const it = carrito[+inp.dataset.i];
+    const v = redondear3(num(inp.value));
+    if (v <= 0) carrito.splice(+inp.dataset.i, 1); else it.cant = it.unidad === 'kg' ? v : Math.max(1, Math.round(v));
+    pintarCarrito();
+  });
+
+  $('#buscar-venta').addEventListener('input', sugerirVenta);
+  $('#sugerencias-venta').addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-agregar]');
+    if (!b) return;
+    $('#buscar-venta').value = '';
+    $('#sugerencias-venta').innerHTML = '';
+    agregarAlCarrito(await obtener('productos', b.dataset.agregar));
+  });
+
+  // Cobro
+  $('#cobro').addEventListener('change', (e) => { if (e.target.name === 'pago') mostrarPanelPago(); });
+  $('#recibido').addEventListener('input', calcularVuelto);
+  $('#rapidos').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-recibido]');
+    if (b) { $('#recibido').value = (+b.dataset.recibido).toFixed(2); calcularVuelto(); }
+  });
+  $('#cliente-fiado').addEventListener('input', async () => {
+    const n = $('#cliente-fiado').value.trim();
+    if (!n) return ($('#cliente-fiado-info').textContent = '');
+    const c = await buscarClientePorNombre(n);
+    if (!c) return ($('#cliente-fiado-info').textContent = 'Cliente nuevo: se creará al guardar.');
+    const { deuda } = await deudas();
+    $('#cliente-fiado-info').textContent = `Ya debe ${soles(Math.max(deuda[c.id], 0))}. Con esta venta: ${soles(Math.max(deuda[c.id], 0) + totalCarrito())}.`;
+  });
+
+  $('#buscar-producto').addEventListener('input', pintarProductos);
+  $('#buscar-cliente').addEventListener('input', pintarClientes);
+  $('[aria-label=Filtrar]').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-filtro]');
+    if (!b) return;
+    filtro = b.dataset.filtro;
+    $$('[data-filtro]').forEach((x) => x.setAttribute('aria-checked', x === b));
+    pintarProductos();
+  });
+  $('[aria-label=Periodo]').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-periodo]');
+    if (!b) return;
+    periodo = b.dataset.periodo;
+    $$('[data-periodo]').forEach((x) => x.setAttribute('aria-checked', x === b));
+    pintarResumen();
+  });
+
+  // Abrir elementos de listas con toque o teclado
+  const alActivar = (sel, fn) => {
+    const h = (e) => { const el = e.target.closest(sel); if (el && !e.target.closest('button.mini')) fn(el); };
+    document.addEventListener('click', h);
+    document.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.(sel)) { e.preventDefault(); h(e); } });
+  };
+  alActivar('#lista-productos [data-codigo]', async (el) => abrirDetalle(await obtener('productos', el.dataset.codigo)));
+  alActivar('#lista-clientes [data-cliente]', (el) => abrirCliente(+el.dataset.cliente));
+  alActivar('#r-ventas [data-venta]', (el) => abrirVenta(+el.dataset.venta));
+
+  $('#form-producto').addEventListener('submit', guardarFormulario);
+  $('#form-cliente').addEventListener('submit', guardarCliente);
+  $('#form-gasto').addEventListener('submit', guardarGasto);
+  $('#form-manual').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const c = $('#codigo-manual').value.trim();
+    $('#codigo-manual').value = '';
+    ultimo = { codigo: '', t: 0 };
+    alLeer(c);
+  });
+  $('#escaner').addEventListener('cancel', (e) => { e.preventDefault(); cerrarEscaner(); });
+  $$('[data-paso]').forEach((b) => b.addEventListener('click', () => {
+    const i = $('#detalle-cant');
+    const paso = detalleActual?.unidad === 'kg' ? 0.5 : 1;
+    i.value = Math.max(paso, redondear3(num(i.value) + +b.dataset.paso * paso));
+  }));
+  $('#archivo-restaurar').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) restaurar(f); e.target.value = ''; });
+  $('#caja-inicial').addEventListener('change', () => { localStorage.setItem('caja-' + hoyLocal(), num($('#caja-inicial').value)); pintarResumen(); });
+  $('#letra-grande').addEventListener('change', (e) => { guardarAjuste('letraGrande', e.target.checked); aplicarAjustes(); });
+  $('#sonido').addEventListener('change', (e) => guardarAjuste('sonido', e.target.checked));
+  $('#nombre-bodega').addEventListener('change', (e) => guardarAjuste('nombre', e.target.value.trim()));
+  addEventListener('afterprint', () => { $('#zona-impresion').innerHTML = ''; });
+
+  const red = () => { $('#estado-red').hidden = navigator.onLine; };
+  addEventListener('online', red); addEventListener('offline', red); red();
+}
+
 // ---------- Inicio ----------
 (async function iniciar() {
   db = await abrirDB();
+  aplicarAjustes();
   eventos();
   prepararInstalacion();
   pintarCarrito();
   navigator.storage?.persist?.();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
-  window.__bodega = { obtenerTodos, guardarProducto, registrarVenta, alLeer }; // para pruebas
+  window.__bodega = { obtenerTodos, obtener, guardarProducto, registrarVenta, alLeer, deudas }; // para pruebas
 })();

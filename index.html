@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Mi Bodega</title>
   <meta name="theme-color" content="#1f4e3d">
-  <meta name="description" content="Inventario y ventas de la bodega escaneando los productos con el celular.">
+  <meta name="description" content="Inventario, ventas, fiado y caja de la bodega escaneando los productos con el celular.">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
@@ -41,7 +41,7 @@
         <div class="total"><span>Total</span><strong id="total-venta">S/ 0.00</strong></div>
         <div class="fila">
           <button class="boton" data-accion="vaciar-carrito">Cancelar</button>
-          <button class="boton primario" data-accion="cobrar">Cobrar</button>
+          <button class="boton primario" data-accion="abrir-cobro">Cobrar</button>
         </div>
       </div>
     </section>
@@ -58,45 +58,96 @@
         <button role="radio" aria-checked="true" data-filtro="todos">Todos</button>
         <button role="radio" aria-checked="false" data-filtro="bajo">Por acabarse</button>
         <button role="radio" aria-checked="false" data-filtro="cero">Agotados</button>
+        <button role="radio" aria-checked="false" data-filtro="vence">Por vencer</button>
       </div>
       <ul id="lista-productos" class="lista"></ul>
       <p id="productos-vacio" class="vacio" hidden>Todavía no hay productos. Toca «Escanear» y pasa el código de barras de un producto.</p>
+      <button class="boton" data-accion="abrir-etiquetas">Imprimir etiquetas con QR y precio</button>
+    </section>
+
+    <!-- FIADO -->
+    <section id="vista-fiado" class="vista">
+      <div class="tarjeta destacada"><span>Te deben en total</span><strong id="f-total">S/ 0.00</strong><small id="f-n"></small></div>
+      <div class="fila">
+        <label for="buscar-cliente" class="sr">Buscar cliente</label>
+        <input id="buscar-cliente" type="search" placeholder="Buscar cliente" autocomplete="off">
+      </div>
+      <button class="boton" data-accion="nuevo-cliente">+ Nuevo cliente</button>
+      <ul id="lista-clientes" class="lista"></ul>
+      <p id="clientes-vacio" class="vacio" hidden>Aún no hay clientes. Cuando cobres una venta, elige «Fiado» y escribe el nombre.</p>
     </section>
 
     <!-- RESUMEN -->
     <section id="vista-resumen" class="vista">
-      <div class="tarjetas">
-        <div class="tarjeta"><span>Vendido hoy</span><strong id="r-hoy">S/ 0.00</strong><small id="r-hoy-n"></small></div>
-        <div class="tarjeta"><span>Ganancia de hoy</span><strong id="r-ganancia">S/ 0.00</strong><small>aprox., según el costo</small></div>
-        <div class="tarjeta"><span>Vendido en 7 días</span><strong id="r-semana">S/ 0.00</strong></div>
-        <div class="tarjeta"><span>Mercadería en tienda</span><strong id="r-valor">S/ 0.00</strong><small id="r-valor-n"></small></div>
+      <div class="filtros" role="radiogroup" aria-label="Periodo">
+        <button role="radio" aria-checked="true" data-periodo="hoy">Hoy</button>
+        <button role="radio" aria-checked="false" data-periodo="semana">7 días</button>
+        <button role="radio" aria-checked="false" data-periodo="mes">Este mes</button>
       </div>
-      <h2>Ventas de los últimos 7 días</h2>
+      <div class="tarjetas">
+        <div class="tarjeta"><span>Vendido</span><strong id="r-vendido">S/ 0.00</strong><small id="r-n"></small></div>
+        <div class="tarjeta"><span>Ganancia de lo vendido</span><strong id="r-ganancia">S/ 0.00</strong><small>precio − costo</small></div>
+        <div class="tarjeta"><span>Gastos</span><strong id="r-gastos">S/ 0.00</strong><small id="r-gastos-n"></small></div>
+        <div class="tarjeta"><span>Te quedó</span><strong id="r-neto">S/ 0.00</strong><small>ganancia − gastos</small></div>
+      </div>
+
+      <div id="caja" class="caja">
+        <h2>Caja de hoy</h2>
+        <dl>
+          <div><dt>Abrí la caja con</dt><dd><input id="caja-inicial" inputmode="decimal" aria-label="Con cuánto abrí la caja hoy" placeholder="0.00"></dd></div>
+          <div><dt>Ventas en efectivo</dt><dd id="c-efectivo">S/ 0.00</dd></div>
+          <div><dt>Cobros de fiado en efectivo</dt><dd id="c-abonos">S/ 0.00</dd></div>
+          <div><dt>Gastos pagados</dt><dd id="c-gastos">− S/ 0.00</dd></div>
+          <div class="total-caja"><dt>Debe haber en el cajón</dt><dd id="c-cajon">S/ 0.00</dd></div>
+          <div><dt>Yape</dt><dd id="c-yape">S/ 0.00</dd></div>
+          <div><dt>Plin</dt><dd id="c-plin">S/ 0.00</dd></div>
+          <div><dt>Fiado de hoy</dt><dd id="c-fiado">S/ 0.00</dd></div>
+        </dl>
+      </div>
+
+      <button class="boton" data-accion="nuevo-gasto">+ Registrar un gasto</button>
+
+      <h2>Ventas por día</h2>
       <div id="grafico" class="grafico" role="img"></div>
+
+      <h2>Ventas <small id="h-titulo"></small></h2>
+      <ul id="r-ventas" class="lista compacta"></ul>
+      <h2>Gastos</h2>
+      <ul id="r-lista-gastos" class="lista compacta"></ul>
       <h2>Por acabarse</h2>
       <ul id="r-bajos" class="lista compacta"></ul>
-      <h2>Lo más vendido (7 días)</h2>
+      <button class="boton" data-accion="lista-compras" id="boton-compras" hidden>Enviar lista de compras por WhatsApp</button>
+      <h2>Por vencer</h2>
+      <ul id="r-vence" class="lista compacta"></ul>
+      <h2>Lo más vendido</h2>
       <ol id="r-top" class="lista compacta"></ol>
-      <h2>Últimos movimientos</h2>
-      <ul id="r-movs" class="lista compacta"></ul>
     </section>
 
     <!-- MÁS -->
     <section id="vista-mas" class="vista">
       <h2>Guardar una copia</h2>
       <p>Los datos viven en este celular. Descarga una copia cada semana y guárdala en Drive o WhatsApp por si el celular se pierde.</p>
+      <p id="aviso-copia" class="alerta" hidden></p>
       <button class="boton primario" data-accion="respaldo">Descargar copia de seguridad</button>
       <button class="boton" data-accion="exportar-productos">Productos en Excel</button>
       <button class="boton" data-accion="exportar-ventas">Ventas en Excel</button>
+      <button class="boton" data-accion="exportar-fiado">Fiado en Excel</button>
       <h2>Recuperar una copia</h2>
       <label class="boton" for="archivo-restaurar">Abrir copia de seguridad…</label>
       <input id="archivo-restaurar" type="file" accept=".json,application/json" hidden>
+      <h2>Ajustes</h2>
+      <label class="interruptor"><input type="checkbox" id="letra-grande"> Letra más grande</label>
+      <label class="interruptor"><input type="checkbox" id="sonido" checked> Pitido al escanear</label>
+      <label>Nombre de la bodega (sale en las etiquetas y mensajes)<input id="nombre-bodega" maxlength="40" placeholder="Bodega…"></label>
       <h2>Ayuda</h2>
       <ul class="ayuda">
-        <li><b>Vender:</b> escanea cada producto, revisa el total y toca «Cobrar». El stock baja solo.</li>
+        <li><b>Vender:</b> escanea cada producto, toca «Cobrar», elige cómo pagó (efectivo, Yape, Plin o fiado) y guarda. Si es efectivo, te dice el vuelto.</li>
         <li><b>Llegó mercadería:</b> en «Productos», escanea el producto y toca «Llegó mercadería».</li>
         <li><b>Producto nuevo:</b> al escanear un código que no existe, la app pide nombre y precio.</li>
-        <li><b>Sin código (pan, huevos, granel):</b> «Productos» → «+ Sin código»; al vender, búscalo por nombre.</li>
+        <li><b>Sin código (pan, huevos, granel):</b> «Productos» → «+ Sin código». Puedes imprimirle una etiqueta QR para escanearlo después. Si se vende por kilo, márcalo «por kilo».</li>
+        <li><b>Fiado:</b> al cobrar elige «Fiado» y el cliente. Cuando te pague, entra a «Fiado», toca su nombre y «Registrar pago».</li>
+        <li><b>Gastos:</b> en «Resumen» → «Registrar un gasto» (pago a proveedor, luz, bolsas…). Así sabes cuánto te quedó de verdad.</li>
+        <li><b>Me equivoqué en una venta:</b> «Resumen» → toca la venta → «Anular venta». El stock vuelve.</li>
       </ul>
       <p class="pequeno" id="info-almacen"></p>
     </section>
@@ -105,6 +156,7 @@
   <nav class="nav" aria-label="Secciones">
     <button data-vista="vender" aria-current="page"><span aria-hidden="true">🛒</span>Vender</button>
     <button data-vista="productos"><span aria-hidden="true">📦</span>Productos</button>
+    <button data-vista="fiado"><span aria-hidden="true">📒</span>Fiado</button>
     <button data-vista="resumen"><span aria-hidden="true">📊</span>Resumen</button>
     <button data-vista="mas"><span aria-hidden="true">⋯</span>Más</button>
   </nav>
@@ -114,6 +166,7 @@
     <div class="camara">
       <video id="video" playsinline muted></video>
       <div class="mira" aria-hidden="true"></div>
+      <button type="button" id="linterna" class="linterna" data-accion="linterna" hidden aria-label="Prender linterna">🔦</button>
       <p id="escaner-msg" class="escaner-msg">Apunta al código de barras</p>
     </div>
     <ul id="escaneados" class="escaneados" aria-live="polite"></ul>
@@ -125,7 +178,7 @@
     <button class="boton primario" data-accion="cerrar-escaner">Listo</button>
   </dialog>
 
-  <!-- FICHA / FORMULARIO DE PRODUCTO -->
+  <!-- FORMULARIO DE PRODUCTO -->
   <dialog id="ficha" class="hoja" aria-labelledby="ficha-titulo">
     <form id="form-producto" method="dialog">
       <h2 id="ficha-titulo">Producto nuevo</h2>
@@ -135,12 +188,22 @@
         <label>Precio de venta (S/)<input name="precio" inputmode="decimal" required pattern="[0-9]+([.,][0-9]{1,2})?"></label>
         <label>Me costó (S/)<input name="costo" inputmode="decimal" pattern="[0-9]+([.,][0-9]{1,2})?" placeholder="opcional"></label>
       </div>
+      <fieldset class="segmento">
+        <legend>Se vende</legend>
+        <label><input type="radio" name="unidad" value="u" checked> Por unidad</label>
+        <label><input type="radio" name="unidad" value="kg"> Por kilo</label>
+      </fieldset>
       <div class="fila">
-        <label>Cuántos hay<input name="stock" inputmode="numeric" pattern="-?[0-9]+" value="0"></label>
-        <label>Avisar cuando queden<input name="minimo" inputmode="numeric" pattern="[0-9]+" value="3"></label>
+        <label>Cuántos hay<input name="stock" inputmode="decimal" pattern="-?[0-9]+([.,][0-9]{1,3})?" value="0"></label>
+        <label>Avisar cuando queden<input name="minimo" inputmode="decimal" pattern="[0-9]+([.,][0-9]{1,3})?" value="3"></label>
       </div>
-      <label>Categoría<input name="categoria" list="categorias" maxlength="40" placeholder="Bebidas, abarrotes…"></label>
+      <div class="fila">
+        <label>Categoría<input name="categoria" list="categorias" maxlength="40" placeholder="Bebidas…"></label>
+        <label>Proveedor<input name="proveedor" list="proveedores" maxlength="40" placeholder="opcional"></label>
+      </div>
+      <label>Vence el (opcional)<input name="vence" type="date"></label>
       <datalist id="categorias"></datalist>
+      <datalist id="proveedores"></datalist>
       <div class="fila">
         <button type="button" class="boton" data-accion="cerrar-ficha">Cancelar</button>
         <button type="submit" class="boton primario">Guardar</button>
@@ -154,22 +217,140 @@
     <h2 id="detalle-nombre"></h2>
     <p id="detalle-info" class="pequeno"></p>
     <div class="grande-stock"><span>Quedan</span><strong id="detalle-stock">0</strong></div>
-    <label for="detalle-cant">¿Cuántos llegaron?</label>
+    <label for="detalle-cant" id="detalle-cant-label">¿Cuántos llegaron?</label>
     <div class="contador">
       <button type="button" data-paso="-1" aria-label="Menos">−</button>
-      <input id="detalle-cant" inputmode="numeric" value="1">
+      <input id="detalle-cant" inputmode="decimal" value="1">
       <button type="button" data-paso="1" aria-label="Más">+</button>
     </div>
+    <label>Nuevo costo (opcional, si cambió)<input id="detalle-costo" inputmode="decimal" placeholder="igual que antes"></label>
     <button class="boton primario" data-accion="entrada">Llegó mercadería</button>
     <div class="fila">
-      <button class="boton" data-accion="editar">Editar precio / datos</button>
+      <button class="boton" data-accion="editar">Editar datos</button>
       <button class="boton" data-accion="cerrar-detalle">Cerrar</button>
     </div>
   </dialog>
 
+  <!-- COBRAR -->
+  <dialog id="cobro" class="hoja" aria-labelledby="cobro-titulo">
+    <h2 id="cobro-titulo">Cobrar <span id="cobro-total"></span></h2>
+    <fieldset class="metodos">
+      <legend>¿Cómo pagó?</legend>
+      <label><input type="radio" name="pago" value="efectivo" checked><span>💵 Efectivo</span></label>
+      <label><input type="radio" name="pago" value="yape"><span>Yape</span></label>
+      <label><input type="radio" name="pago" value="plin"><span>Plin</span></label>
+      <label><input type="radio" name="pago" value="fiado"><span>📒 Fiado</span></label>
+    </fieldset>
+    <div id="panel-efectivo" class="panel">
+      <label for="recibido">Te pagó con</label>
+      <input id="recibido" inputmode="decimal" placeholder="0.00">
+      <div class="rapidos" id="rapidos"></div>
+      <div class="vuelto"><span>Vuelto</span><strong id="vuelto">S/ 0.00</strong></div>
+    </div>
+    <div id="panel-fiado" class="panel" hidden>
+      <label for="cliente-fiado">¿A quién le fías?</label>
+      <input id="cliente-fiado" list="lista-nombres-clientes" placeholder="Nombre del cliente" autocomplete="off">
+      <datalist id="lista-nombres-clientes"></datalist>
+      <p id="cliente-fiado-info" class="pequeno"></p>
+    </div>
+    <div class="fila">
+      <button class="boton" data-accion="cerrar-cobro">Volver</button>
+      <button class="boton primario" data-accion="confirmar-cobro">Guardar venta</button>
+    </div>
+  </dialog>
+
+  <!-- CLIENTE -->
+  <dialog id="cliente" class="hoja" aria-labelledby="cliente-nombre">
+    <h2 id="cliente-nombre"></h2>
+    <div class="grande-stock"><span>Te debe</span><strong id="cliente-deuda">S/ 0.00</strong></div>
+    <label for="abono-monto">Registrar pago</label>
+    <div class="fila">
+      <input id="abono-monto" inputmode="decimal" placeholder="Monto S/">
+      <select id="abono-metodo" aria-label="Cómo pagó">
+        <option value="efectivo">Efectivo</option><option value="yape">Yape</option><option value="plin">Plin</option>
+      </select>
+    </div>
+    <div class="fila">
+      <button class="boton" data-accion="abono-todo">Pagó todo</button>
+      <button class="boton primario" data-accion="registrar-abono">Registrar pago</button>
+    </div>
+    <button class="boton" data-accion="recordar-cliente" id="boton-recordar">Recordarle por WhatsApp</button>
+    <h2>Movimientos</h2>
+    <ul id="cliente-movs" class="lista compacta"></ul>
+    <div class="fila">
+      <button class="boton" data-accion="editar-cliente">Editar</button>
+      <button class="boton" data-accion="cerrar-cliente">Cerrar</button>
+    </div>
+  </dialog>
+
+  <!-- FORMULARIO CLIENTE -->
+  <dialog id="ficha-cliente" class="hoja" aria-labelledby="fc-titulo">
+    <form id="form-cliente" method="dialog">
+      <h2 id="fc-titulo">Nuevo cliente</h2>
+      <label>Nombre<input name="nombre" required maxlength="60" autocomplete="off"></label>
+      <label>Celular (opcional, para recordarle por WhatsApp)<input name="telefono" inputmode="tel" maxlength="15" placeholder="9xx xxx xxx"></label>
+      <label>Nota (opcional)<input name="nota" maxlength="80" placeholder="Vecina del 2.º piso…"></label>
+      <div class="fila">
+        <button type="button" class="boton" data-accion="cerrar-ficha-cliente">Cancelar</button>
+        <button type="submit" class="boton primario">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- GASTO -->
+  <dialog id="gasto" class="hoja" aria-labelledby="gasto-titulo">
+    <form id="form-gasto" method="dialog">
+      <h2 id="gasto-titulo">Registrar un gasto</h2>
+      <label>Monto (S/)<input name="monto" inputmode="decimal" required pattern="[0-9]+([.,][0-9]{1,2})?"></label>
+      <fieldset class="chips">
+        <legend>¿En qué?</legend>
+        <label><input type="radio" name="concepto" value="Proveedor" checked><span>Proveedor</span></label>
+        <label><input type="radio" name="concepto" value="Luz"><span>Luz</span></label>
+        <label><input type="radio" name="concepto" value="Agua"><span>Agua</span></label>
+        <label><input type="radio" name="concepto" value="Alquiler"><span>Alquiler</span></label>
+        <label><input type="radio" name="concepto" value="Bolsas"><span>Bolsas</span></label>
+        <label><input type="radio" name="concepto" value="Pasaje"><span>Pasaje</span></label>
+        <label><input type="radio" name="concepto" value="Otro"><span>Otro</span></label>
+      </fieldset>
+      <label>Detalle (opcional)<input name="nota" maxlength="80" placeholder="Gloria, factura 123…"></label>
+      <label class="interruptor"><input type="checkbox" name="caja" checked> Salió del cajón</label>
+      <div class="fila">
+        <button type="button" class="boton" data-accion="cerrar-gasto">Cancelar</button>
+        <button type="submit" class="boton primario">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DETALLE DE VENTA -->
+  <dialog id="venta" class="hoja" aria-labelledby="venta-titulo">
+    <h2 id="venta-titulo"></h2>
+    <p id="venta-info" class="pequeno"></p>
+    <ul id="venta-items" class="lista compacta"></ul>
+    <div class="total"><span>Total</span><strong id="venta-total"></strong></div>
+    <button class="boton peligro" data-accion="anular-venta" id="boton-anular">Anular venta (devuelve el stock)</button>
+    <button class="boton" data-accion="cerrar-venta">Cerrar</button>
+  </dialog>
+
+  <!-- ETIQUETAS -->
+  <dialog id="etiquetas" class="hoja" aria-labelledby="et-titulo">
+    <h2 id="et-titulo">Etiquetas con QR</h2>
+    <p class="pequeno">Marca los productos. Se imprime una hoja con su QR, nombre y precio: pégala en el estante o en el producto y escanéala al vender.</p>
+    <div class="fila">
+      <button class="boton" data-accion="et-sin-codigo">Solo sin código</button>
+      <button class="boton" data-accion="et-ninguno">Ninguno</button>
+    </div>
+    <ul id="et-lista" class="lista compacta seleccion"></ul>
+    <div class="fila">
+      <button class="boton" data-accion="cerrar-etiquetas">Cerrar</button>
+      <button class="boton primario" data-accion="imprimir-etiquetas">Imprimir</button>
+    </div>
+  </dialog>
+
+  <div id="zona-impresion" aria-hidden="true"></div>
   <div id="aviso" class="aviso" role="status" aria-live="polite"></div>
 
   <script src="vendor/barcode-detector-3.2.6.js"></script>
+  <script src="vendor/qrcode-generator-2.0.4.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
