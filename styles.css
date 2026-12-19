@@ -252,6 +252,8 @@ legend { font-size: .9rem; color: var(--gris); margin-bottom: 6px; padding: 0; }
 .mini.claro { color: #fff; border: 1px solid #666; border-radius: 8px; min-width: 44px; }
 .ficha-cabeza { display: flex; gap: 12px; align-items: center; }
 .ficha-cabeza img { width: 64px; height: 64px; object-fit: contain; background: #fff; border: 1px solid var(--borde); border-radius: 12px; flex: none; }
+.foto { display: grid; gap: 4px; justify-items: center; align-content: center; flex: none; min-width: 72px; min-height: 48px; font-size: .8rem; color: var(--verde); font-weight: 700; cursor: pointer; }
+#ficha-titulo:focus { outline: none; }
 .fuente { margin: 0; font-size: .85rem; color: var(--verde); background: var(--verde-claro); border-radius: 8px; padding: 6px 10px; }
 .fuente:empty, #ficha-precio-nota:empty { display: none; }
 .miniatura { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: 8px; flex: none; }

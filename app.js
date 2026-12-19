@@ -2,7 +2,7 @@
    Datos: IndexedDB en el propio teléfono. Lector: barcode-detector (ZXing-C++ WASM, MIT).
    QR de etiquetas: qrcode-generator (MIT). */
 'use strict';
-const VERSION_APP = '14-dic-2026 · dictado y prefijos';
+const VERSION_APP = '19-dic-2026 · precio automático';
 
 // ---------- Base de datos ----------
 const DB_NOMBRE = 'mi-bodega';
@@ -11,7 +11,7 @@ let db;
 
 function abrirDB() {
   return new Promise((ok, mal) => {
-    const req = indexedDB.open(DB_NOMBRE, 2);
+    const req = indexedDB.open(DB_NOMBRE, 3);
     req.onupgradeneeded = (e) => {
       const d = req.result;
       if (e.oldVersion < 1) {
@@ -24,8 +24,10 @@ function abrirDB() {
         d.createObjectStore('abonos', { keyPath: 'id', autoIncrement: true }).createIndex('clienteId', 'clienteId');
         d.createObjectStore('gastos', { keyPath: 'id', autoIncrement: true }).createIndex('fecha', 'fecha');
       }
+      // Solo agrega un índice: no cambia ningún dato. Sirve para hallar al instante el último precio de un código.
+      if (e.oldVersion < 3) req.transaction.objectStore('movimientos').createIndex('codigo', 'codigo');
     };
-    req.onsuccess = () => ok(req.result);
+    req.onsuccess = () => { req.result.onversionchange = () => req.result.close(); ok(req.result); };
     req.onerror = () => mal(req.error);
   });
 }
@@ -44,6 +46,7 @@ function tx(stores, modo, fn) {
 const pedir = (r) => new Promise((ok, mal) => { r.onsuccess = () => ok(r.result); r.onerror = () => mal(r.error); });
 const obtenerTodos = (store) => pedir(db.transaction([store], 'readonly').objectStore(store).getAll());
 const obtener = (store, k) => pedir(db.transaction([store], 'readonly').objectStore(store).get(k));
+const movimientosDe = (codigo) => pedir(db.transaction(['movimientos'], 'readonly').objectStore('movimientos').index('codigo').getAll(codigo));
 const poner = (store, obj) => tx([store], 'readwrite', (t, c) => { t.objectStore(store).put(obj).onsuccess = (e) => { c.v = e.target.result; }; });
 const borrar = (store, k) => tx([store], 'readwrite', (t) => t.objectStore(store).delete(k));
 
@@ -52,7 +55,7 @@ async function guardarProducto(prod, mov) {
   prod.actualizado = new Date().toISOString();
   await tx(['productos', 'movimientos'], 'readwrite', (t) => {
     t.objectStore('productos').put(prod);
-    if (mov) t.objectStore('movimientos').add({ fecha: prod.actualizado, codigo: prod.codigo, nombre: prod.nombre, ...mov });
+    if (mov) t.objectStore('movimientos').add({ fecha: prod.actualizado, codigo: prod.codigo, nombre: prod.nombre, ...(prod.costoEstimado ? { costoEstimado: true } : {}), ...mov });
   });
 }
 
@@ -67,7 +70,7 @@ async function registrarVenta(items, pago) {
     vreq.onsuccess = () => {
       c.v = vreq.result;
       for (const it of items) {
-        t.objectStore('movimientos').add({ fecha, codigo: it.codigo, nombre: it.nombre, tipo: 'venta', cantidad: -it.cant, precio: it.precio, costo: it.costo, ventaId: c.v });
+        t.objectStore('movimientos').add({ fecha, codigo: it.codigo, nombre: it.nombre, tipo: 'venta', cantidad: -it.cant, precio: it.precio, costo: it.costo, ...(it.costoEstimado ? { costoEstimado: true } : {}), ventaId: c.v });
         ps.get(it.codigo).onsuccess = (e) => {
           const p = e.target.result;
           if (p) { p.stock = redondear3((p.stock || 0) - it.cant); p.actualizado = fecha; ps.put(p); }
@@ -252,7 +255,16 @@ function recortarMira() {
   return lienzo;
 }
 
+// Deja lista la conexión con las bases abiertas para que los datos lleguen antes al escanear algo nuevo.
+function prepararConexion() {
+  $$('link[data-bases]').forEach((l) => l.remove());
+  if (!navigator.onLine) return;
+  for (const [, host] of BASES) document.head.append(Object.assign(document.createElement('link'), { rel: 'preconnect', href: `https://${host}`, crossOrigin: 'anonymous' }));
+  $$('link[rel=preconnect]').forEach((l) => { l.dataset.bases = ''; });
+}
+
 async function abrirEscaner(modo) {
+  if (modo !== 'venta') prepararConexion();
   modoEscaner = modo;
   recepcion = {};
   candidato = { codigo: '', n: 0, t: 0 };
@@ -379,7 +391,18 @@ async function procesarLecturas(r) {
   // El mismo producto cuenta otra vez solo si salió del recuadro (o pasaron 2,5 s).
   if (codigo === aceptado.codigo && ahora - aceptado.t < 2500) { aceptado.t = ahora; return; }
   aceptado = { codigo, t: ahora };
-  await alLeer(codigo);
+  await alLeer(codigo, () => fotoChica($('#video')));
+}
+
+// Foto cuadrada y liviana (unos 10 KB) para la ficha. Sirve con el video de la cámara o con una imagen.
+function fotoChica(origen, lado = 240) {
+  const w = origen.videoWidth || origen.width, h = origen.videoHeight || origen.height;
+  if (!w || !h) return '';
+  const c = document.createElement('canvas');
+  c.width = c.height = lado;
+  const m = Math.min(w, h);
+  c.getContext('2d').drawImage(origen, (w - m) / 2, (h - m) / 2, m, m, 0, 0, lado, lado);
+  return c.toDataURL('image/jpeg', 0.7);
 }
 
 function cerrarEscaner() {
@@ -408,7 +431,7 @@ function mostrarFlash(texto, ok = true) {
   mostrarFlash.t = setTimeout(() => (f.className = 'flash'), 1100);
 }
 
-async function alLeer(codigo) {
+async function alLeer(codigo, tomarFoto) {
   if (!codigo) return;
   const mira = $('.mira');
   mira.classList.add('ok'); setTimeout(() => mira.classList.remove('ok'), 350);
@@ -416,11 +439,12 @@ async function alLeer(codigo) {
 
   if (!prod) {
     pitido(false);
-    if (modoEscaner === 'producto') { cerrarEscaner(); abrirFormulario({ codigo }); return; }
+    const foto = tomarFoto?.() || '';
+    if (modoEscaner === 'producto') { cerrarEscaner(); abrirFormulario({ codigo }, { foto }); return; }
     // venta o mercadería: registrar sin salir del escáner
     pausarEscaner(true);
     mostrarFlash('Producto nuevo', false);
-    abrirFormulario({ codigo }, { desdeEscaner: true, luegoAlCarrito: modoEscaner === 'venta', stockInicial: modoEscaner === 'mercaderia' ? 1 : 0 });
+    abrirFormulario({ codigo }, { foto, desdeEscaner: true, luegoAlCarrito: modoEscaner === 'venta', stockInicial: modoEscaner === 'mercaderia' ? 1 : 0 });
     return;
   }
 
@@ -473,7 +497,7 @@ const totalCarrito = () => redondear(carrito.reduce((s, i) => s + i.precio * i.c
 function agregarAlCarrito(p) {
   const it = carrito.find((i) => i.codigo === p.codigo);
   if (it) it.cant = redondear3(it.cant + (p.unidad === 'kg' ? 0.25 : 1));
-  else carrito.unshift({ codigo: p.codigo, nombre: p.nombre, precio: p.precio, costo: p.costo || 0, cant: p.unidad === 'kg' ? 0.25 : 1, stock: p.stock, unidad: p.unidad || 'u' });
+  else carrito.unshift({ codigo: p.codigo, nombre: p.nombre, precio: p.precio, costo: p.costo || 0, costoEstimado: !!p.costoEstimado, cant: p.unidad === 'kg' ? 0.25 : 1, stock: p.stock, unidad: p.unidad || 'u' });
   pintarCarrito();
   if (p.unidad === 'kg' && !$('#escaner').open) {
     const i = carrito.findIndex((x) => x.codigo === p.codigo);
@@ -557,7 +581,7 @@ async function confirmarCobro() {
     pago.clienteId = c.id;
     pago.clienteNombre = c.nombre;
   }
-  const items = carrito.map(({ codigo, nombre, precio, costo, cant, unidad }) => ({ codigo, nombre, precio, costo, cant, unidad }));
+  const items = carrito.map(({ codigo, nombre, precio, costo, costoEstimado, cant, unidad }) => ({ codigo, nombre, precio, costo, cant, unidad, ...(costoEstimado ? { costoEstimado } : {}) }));
   await registrarVenta(items, pago);
   carrito = [];
   pintarCarrito();
@@ -591,36 +615,46 @@ async function pintarProductos() {
   }).join('');
 }
 
-let fichaActual = null, fichaOpciones = {}, precioTocado = false;
+let fichaActual = null, fichaOpciones = {};
+// Lo que la dueña escribe (tocado) nunca se pisa. «ficha» guarda lo que se sabe del producto abierto.
+let precioTocado = false, costoTocado = false;
+let ficha = { existe: false, productos: [], historial: null, marca: '', costoEstimado: false, fotoPropia: false, buscando: false };
 
 async function abrirFormulario(prod, opciones = {}) {
   fichaActual = prod;
   fichaOpciones = opciones;
-  precioTocado = false;
   const f = $('#form-producto');
   const existe = !!prod.nombre;
+  const [ps, historial] = await Promise.all([
+    obtenerTodos('productos'),
+    existe ? null : movimientosDe(prod.codigo).then((ms) => Precio.ultimoPrecio(prod.codigo, ms)),
+  ]);
+  ficha = { existe, productos: ps, historial, marca: '', costoEstimado: !!prod.costoEstimado, fotoPropia: false, buscando: !existe && !prod.codigo.startsWith('BOD-') };
+  precioTocado = existe; // al editar se respeta su precio
+  costoTocado = false;
   $('#ficha-titulo').textContent = existe ? 'Editar producto' : 'Producto nuevo';
   $('#ficha-codigo').textContent = prod.codigo.startsWith('BOD-') ? 'Sin código de barras (puedes imprimirle una etiqueta QR)' : 'Código: ' + prod.codigo;
   $('#ficha-fuente').textContent = '';
-  f.nombre.value = prod.nombre || '';
+  f.nombre.value = prod.nombre || historial?.nombre || '';
   f.precio.value = prod.precio ?? '';
   f.costo.value = prod.costo || '';
   f.stock.value = prod.stock ?? opciones.stockInicial ?? 0;
   f.minimo.value = prod.minimo ?? 3;
-  f.categoria.value = prod.categoria || '';
-  f.proveedor.value = prod.proveedor || ajustes().ultimoProveedor || '';
+  f.categoria.value = prod.categoria || historial?.categoria || '';
+  f.proveedor.value = prod.proveedor || historial?.proveedor || ajustes().ultimoProveedor || '';
   f.vence.value = prod.vence || '';
   f.querySelector(`input[name=unidad][value="${prod.unidad === 'kg' ? 'kg' : 'u'}"]`).checked = true;
   f.querySelector('[data-accion=borrar-producto]').hidden = !existe;
   $('#guardar-seguir').hidden = !opciones.desdeEscaner;
   $('#guardar-normal').textContent = opciones.desdeEscaner ? 'Guardar y cerrar' : 'Guardar';
+  if (!existe && opciones.foto) prod.imagen = opciones.foto;
   pintarFotoFicha(prod.imagen);
   $('#dictar').hidden = !Reconocer;
-  const ps = await obtenerTodos('productos');
   const unicos = (arr) => arr.filter((c, i, a) => c && a.indexOf(c) === i);
-  $('#categorias').innerHTML = unicos([...Object.keys(MARGEN_CATEGORIA), ...ps.map((p) => p.categoria)])
+  $('#categorias').innerHTML = unicos([...Object.keys(Precio.MARGEN_CATEGORIA), ...ps.map((p) => p.categoria)])
     .map((c) => `<option value="${esc(c)}">`).join('');
   $('#proveedores').innerHTML = unicos(ps.map((p) => p.proveedor)).map((c) => `<option value="${esc(c)}">`).join('');
+  recalcular();
   $('#ficha').showModal();
   if (!existe && !prod.codigo.startsWith('BOD-')) autocompletar(prod.codigo);
   else f.nombre.focus();
@@ -630,23 +664,66 @@ function pintarFotoFicha(url) {
   const img = $('#ficha-foto');
   img.hidden = !url;
   if (url) img.src = url;
+  $('#foto-texto').textContent = url ? 'Cambiar foto' : '📷 Foto';
 }
 
-// Margen típico de bodega por categoría (se puede cambiar en «Más»). Precio sugerido = costo × (1 + margen), redondeado a 10 céntimos hacia arriba.
-const MARGEN_CATEGORIA = { Abarrotes: 15, Bebidas: 25, Lácteos: 15, Golosinas: 30, Limpieza: 20, 'Aseo personal': 20, Panadería: 20, Verduras: 25, Licores: 20, Otros: 20 };
-function margenDe(categoria) {
-  // Si la dueña fijó su propio porcentaje en «Más», manda ese; si no, el típico de la categoría.
-  return ajustes().margen ?? MARGEN_CATEGORIA[categoria] ?? 20;
+async function cambiarFoto(archivo) {
+  const cual = fichaActual;
+  try {
+    const url = fotoChica(await createImageBitmap(archivo));
+    if (fichaActual !== cual) return;
+    ficha.fotoPropia = true;
+    cual.imagen = url;
+    pintarFotoFicha(url);
+  } catch { avisar('No se pudo leer esa foto. Intenta otra vez.'); }
 }
-const precioSugerido = (costo, categoria) => Math.ceil(redondear(costo * (1 + margenDe(categoria) / 100)) * 10 - 1e-9) / 10;
 
-function sugerirPrecio() {
+// Precio y costo de la ficha. La decisión (y su orden) está en precio.js; aquí solo se pinta.
+const margenPara = (categoria) => Precio.margenDe(categoria, ficha.productos, ajustes().margen);
+const precioSugerido = (costo, categoria) => Precio.precioDesdeCosto(costo, margenPara(categoria).valor);
+
+function recalcular() {
   const f = $('#form-producto');
-  const costo = num(f.costo.value);
-  if (!costo || precioTocado) return;
-  const m = margenDe(f.categoria.value.trim());
-  f.precio.value = precioSugerido(costo, f.categoria.value.trim()).toFixed(2);
-  $('#ficha-precio-nota').textContent = `Sugerido: costo + ${m} %. Cámbialo si quieres.`;
+  const categoria = f.categoria.value.trim();
+  const { valor: margen, origen: origenMargen } = margenPara(categoria);
+  const costoReal = costoTocado ? num(f.costo.value) : 0;
+  const parecido = ficha.existe ? null : Precio.buscarParecido(
+    { codigo: fichaActual.codigo, nombre: f.nombre.value, marca: ficha.marca, categoria, unidad: f.unidad.value }, ficha.productos);
+  const s = Precio.sugerir({ historial: ficha.historial, parecido, costoReal, margen });
+
+  if (!precioTocado) f.precio.value = s.precio ? s.precio.toFixed(2) : '';
+  const precio = num(f.precio.value);
+  if (!costoTocado && !ficha.existe) {
+    // Si ella puso otro precio, el costo se estima desde ese precio (salvo que se conozca el costo real).
+    const real = s.costo > 0 && !s.costoEstimado;
+    const costo = real || !precioTocado ? s.costo : precio > 0 ? Precio.costoDesdePrecio(precio, margen) : 0;
+    f.costo.value = costo ? costo.toFixed(2) : '';
+    ficha.costoEstimado = !!costo && !real;
+  }
+
+  const notas = [];
+  if (!precioTocado && s.origen === 'historial') notas.push(`Precio: el último que usaste (${fechaCorta(ficha.historial.fecha)}).`);
+  if (!precioTocado && s.origen === 'parecido') notas.push(`Precio tomado de «${parecido.nombre}», que se parece. Revísalo.`);
+  if (!precioTocado && s.origen === 'costo') notas.push(`Precio: costo + ${margen} %${origenMargen === 'propio' ? `, lo que sueles ganar en ${categoria}` : ''}.`);
+  if (!precio && !ficha.buscando && !ficha.existe) notas.push('Escribe el precio o el costo: todavía no hay con qué calcularlo.');
+  if (ficha.costoEstimado && !costoTocado) notas.push('El costo es estimado: corrígelo cuando lo sepas.');
+  const segunCosto = costoReal ? Precio.precioDesdeCosto(costoReal, margen) : 0;
+  const otro = segunCosto && precio && Math.abs(segunCosto - precio) > 0.004 ? segunCosto : 0;
+  if (otro && precio <= costoReal) notas.push('Ojo: con ese costo no ganas nada.');
+  $('#ficha-precio-nota').textContent = notas.join(' ');
+  const b = $('#usar-precio');
+  b.hidden = !otro;
+  b.value = otro || '';
+  b.textContent = otro ? `Según el costo: usar ${soles(otro)}` : '';
+}
+
+// Lleva el cursor a lo primero que falte; si la ficha está completa, al botón de guardar (así no sale el teclado).
+function enfocarLoQueFalta() {
+  const f = $('#form-producto');
+  if (f.contains(document.activeElement) && document.activeElement.matches('input') && document.activeElement.value) return;
+  const falta = !f.nombre.value.trim() || f.nombre.value.trim() === ficha.marcaPrefijo ? f.nombre : !f.precio.value ? f.precio : null;
+  if (falta) { falta.focus(); const n = falta.value.length; falta.setSelectionRange?.(n, n); return; }
+  (fichaOpciones.desdeEscaner ? $('#guardar-seguir') : $('#guardar-normal')).focus({ preventScroll: true });
 }
 
 // Traduce las categorías de Open Food Facts a las de la bodega.
@@ -667,12 +744,12 @@ function categoriaDesde(tags = [], base) {
 }
 
 // Busca el producto en las tres bases abiertas (alimentos, aseo personal y limpieza) a la vez.
+const BASES = [['food', 'world.openfoodfacts.org'], ['beauty', 'world.openbeautyfacts.org'], ['products', 'world.openproductsfacts.org']];
 async function buscarEnBasesAbiertas(codigo) {
-  const bases = [['food', 'world.openfoodfacts.org'], ['beauty', 'world.openbeautyfacts.org'], ['products', 'world.openproductsfacts.org']];
   const campos = 'product_name_es,product_name,generic_name_es,brands,quantity,categories_tags,image_front_small_url';
   const ctl = new AbortController();
   setTimeout(() => ctl.abort(), 5000);
-  const intentos = bases.map(async ([base, host]) => {
+  const intentos = BASES.map(async ([base, host]) => {
     const r = await fetch(`https://${host}/api/v2/product/${codigo}.json?fields=${campos}`, { signal: ctl.signal });
     const j = await r.json();
     if (j.status !== 1 || !j.product) throw new Error('no está');
@@ -708,39 +785,42 @@ async function deducirPorPrefijo(codigo) {
 
 async function autocompletar(codigo) {
   const f = $('#form-producto');
-  f.precio.focus();
+  const sigue = () => $('#ficha').open && fichaActual?.codigo === codigo;
+  $('#ficha-titulo').focus(); // sin teclado mientras se llena sola
   const d = await deducirPorPrefijo(codigo);
-  if (d && $('#ficha').open && fichaActual?.codigo === codigo) {
+  if (!sigue()) return;
+  if (d) {
     if (!f.categoria.value && d.categoria) f.categoria.value = d.categoria;
-    if (d.proveedor) f.proveedor.value = d.proveedor;
-    if (!f.nombre.value && d.marca) f.nombre.value = d.marca + ' ';
+    if (d.proveedor && !ficha.historial?.proveedor) f.proveedor.value = d.proveedor;
+    if (!f.nombre.value && d.marca) { f.nombre.value = d.marca + ' '; ficha.marcaPrefijo = d.marca; }
     $('#ficha-fuente').textContent = `Es de la misma empresa que «${d.ejemplo}»${d.parecidos > 1 ? ` y ${d.parecidos - 1} más` : ''}: puse su categoría y proveedor.`;
   }
-  if (!navigator.onLine || !/^\d{8,14}$/.test(codigo)) { f.nombre.focus(); return; }
+  if (!navigator.onLine || !/^\d{8,14}$/.test(codigo)) { ficha.buscando = false; recalcular(); enfocarLoQueFalta(); return; }
   const previo = $('#ficha-fuente').textContent;
   $('#ficha-fuente').textContent = (previo ? previo + ' ' : '') + 'Buscando más datos…';
+  recalcular();
   const r = await buscarEnBasesAbiertas(codigo);
-  if (!$('#ficha').open || fichaActual?.codigo !== codigo) return;
+  if (!sigue()) return;
+  ficha.buscando = false;
   if (!r) {
-    $('#ficha-fuente').textContent = (previo ? previo + ' ' : '') + 'Escribe o dicta 🎤 el nombre una sola vez y quedará guardado.';
-    f.nombre.focus();
-    const n = f.nombre.value; f.nombre.setSelectionRange?.(n.length, n.length);
+    const falta = !f.nombre.value.trim() || f.nombre.value.trim() === ficha.marcaPrefijo;
+    $('#ficha-fuente').textContent = [previo, falta ? 'Escribe o dicta 🎤 el nombre una sola vez y quedará guardado.' : ''].filter(Boolean).join(' ');
+    recalcular();
+    enfocarLoQueFalta();
     return;
   }
   if (d?.marca && f.nombre.value.trim() === d.marca) f.nombre.value = '';
   const { p, base, host } = r;
   const nombreBase = (p.product_name_es || p.product_name || p.generic_name_es || '').trim();
   const marca = (p.brands || '').split(',')[0].trim();
-  const yaTieneMarca = marca && sinTildes(nombreBase).includes(sinTildes(marca.split(' ')[0]));
-  const cantidad = (p.quantity || '').split('(')[0].trim(); // «216 g (9 galletas x 24 g)» → «216 g»
-  const yaTieneCantidad = cantidad && sinTildes(nombreBase).includes(sinTildes(cantidad).replace(/\s/g, ''));
-  const nombre = [nombreBase, yaTieneMarca ? '' : marca, yaTieneCantidad ? '' : cantidad].filter(Boolean).join(' ');
+  const nombre = Precio.armarNombre(nombreBase, marca, p.quantity);
+  ficha.marca = marca;
   if (!f.nombre.value && nombre) f.nombre.value = nombre.slice(0, 80);
   if (!f.categoria.value) f.categoria.value = categoriaDesde(p.categories_tags, base);
-  if (p.image_front_small_url) { fichaActual.imagen = p.image_front_small_url; pintarFotoFicha(p.image_front_small_url); }
-  $('#ficha-fuente').textContent = `Datos de ${host.replace('world.', '')}. Revisa el nombre y pon el precio.`;
-  sugerirPrecio();
-  if (!f.precio.value) f.costo.focus();
+  if (p.image_front_small_url && !ficha.fotoPropia) { fichaActual.imagen = p.image_front_small_url; pintarFotoFicha(p.image_front_small_url); }
+  $('#ficha-fuente').textContent = `Datos de ${host.replace('world.', '')}. Revisa que sea el producto.`;
+  recalcular();
+  enfocarLoQueFalta();
 }
 
 async function guardarFormulario(e, seguir = false) {
@@ -763,6 +843,7 @@ async function guardarFormulario(e, seguir = false) {
     imagen: fichaActual.imagen || antes?.imagen || '',
     creado: antes?.creado || new Date().toISOString(),
   };
+  if (prod.costo > 0 && !costoTocado && ficha.costoEstimado) prod.costoEstimado = true; else delete prod.costoEstimado;
   if (prod.proveedor) guardarAjuste('ultimoProveedor', prod.proveedor);
   const dif = redondear3(prod.stock - (antes?.stock || 0));
   const mov = dif ? { tipo: antes ? 'ajuste' : 'entrada', cantidad: dif, precio: prod.precio, costo: prod.costo } : null;
@@ -792,7 +873,12 @@ function cancelarFicha() {
 
 async function borrarProducto() {
   if (!fichaActual || !confirm(`¿Borrar «${fichaActual.nombre}»? Las ventas pasadas se conservan.`)) return;
-  await borrar('productos', fichaActual.codigo);
+  // Queda su último precio en los movimientos: si vuelve a registrar ese código, la ficha sale llena.
+  const p = await obtener('productos', fichaActual.codigo);
+  await tx(['productos', 'movimientos'], 'readwrite', (t) => {
+    t.objectStore('productos').delete(fichaActual.codigo);
+    if (p) t.objectStore('movimientos').add({ fecha: new Date().toISOString(), codigo: p.codigo, nombre: p.nombre, tipo: 'borrado', cantidad: 0, precio: p.precio, costo: p.costo, categoria: p.categoria, proveedor: p.proveedor, ...(p.costoEstimado ? { costoEstimado: true } : {}) });
+  });
   $('#ficha').close();
   avisar('Producto borrado');
   refrescar();
@@ -805,8 +891,8 @@ function abrirDetalle(p) {
   $('#detalle-nombre').textContent = p.nombre;
   $('#detalle-info').textContent = [
     soles(p.precio) + (p.unidad === 'kg' ? ' el kilo' : ''),
-    p.costo ? 'costó ' + soles(p.costo) : '',
-    p.costo ? `ganas ${soles(p.precio - p.costo)} (${Math.round(((p.precio - p.costo) / p.precio) * 100)} %)` : '',
+    p.costo ? (p.costoEstimado ? 'costo estimado ' : 'costó ') + soles(p.costo) : '',
+    p.costo ? `ganas ${p.costoEstimado ? 'más o menos ' : ''}${soles(p.precio - p.costo)} (${Math.round(((p.precio - p.costo) / p.precio) * 100)} %)` : '',
     p.proveedor ? 'proveedor: ' + p.proveedor : '',
     d === null ? '' : d < 0 ? 'VENCIDO' : `vence en ${d} días`,
   ].filter(Boolean).join(' · ');
@@ -823,7 +909,7 @@ async function registrarEntrada() {
   const p = await obtener('productos', detalleActual.codigo);
   p.stock = redondear3((p.stock || 0) + n);
   const costo = num($('#detalle-costo').value);
-  if (costo > 0) p.costo = redondear(costo);
+  if (costo > 0) { p.costo = redondear(costo); delete p.costoEstimado; }
   await guardarProducto(p, { tipo: 'entrada', cantidad: n, precio: p.precio, costo: p.costo });
   $('#detalle').close();
   pitido();
@@ -847,7 +933,8 @@ function dictarNombre() {
     const f = $('#form-producto');
     const actual = f.nombre.value.trim();
     f.nombre.value = (actual && !sinTildes(t).startsWith(sinTildes(actual)) ? actual + ' ' : '') + t;
-    f.costo.focus();
+    recalcular();
+    enfocarLoQueFalta();
   };
   r.onerror = (e) => avisar(e.error === 'not-allowed' ? 'Dale permiso al micrófono para dictar' : 'No te escuché bien, intenta otra vez');
   r.onend = () => { b.classList.remove('on'); b.setAttribute('aria-label', 'Dictar el nombre'); };
@@ -982,6 +1069,7 @@ async function pintarResumen() {
   $('#r-vendido').textContent = soles(vendido);
   $('#r-n').textContent = `${ventas.length} venta${ventas.length === 1 ? '' : 's'}`;
   $('#r-ganancia').textContent = soles(ganancia);
+  $('#r-ganancia-nota').textContent = ventas.some((v) => v.items.some((it) => it.costoEstimado)) ? 'aproximada: hay costos estimados' : 'precio − costo';
   $('#r-gastos').textContent = soles(gastado);
   $('#r-gastos-n').textContent = `${gastos.length} gasto${gastos.length === 1 ? '' : 's'}`;
   $('#r-neto').textContent = soles(ganancia - gastado);
@@ -1125,16 +1213,16 @@ async function respaldo() {
 
 async function exportarProductos() {
   const ps = await obtenerTodos('productos');
-  const filas = [['Código', 'Nombre', 'Categoría', 'Proveedor', 'Unidad', 'Precio', 'Costo', 'Stock', 'Mínimo', 'Vence']]
-    .concat(ps.map((p) => [p.codigo, p.nombre, p.categoria, p.proveedor, p.unidad === 'kg' ? 'kg' : 'unidad', p.precio.toFixed(2), (p.costo || 0).toFixed(2), p.stock, p.minimo, p.vence]));
+  const filas = [['Código', 'Nombre', 'Categoría', 'Proveedor', 'Unidad', 'Precio', 'Costo', 'Stock', 'Mínimo', 'Vence', 'Costo estimado']]
+    .concat(ps.map((p) => [p.codigo, p.nombre, p.categoria, p.proveedor, p.unidad === 'kg' ? 'kg' : 'unidad', p.precio.toFixed(2), (p.costo || 0).toFixed(2), p.stock, p.minimo, p.vence, p.costoEstimado ? 'sí' : '']));
   descargar(`productos-${hoyLocal()}.csv`, csv(filas), 'text/csv');
 }
 
 async function exportarVentas() {
   const vs = await obtenerTodos('ventas');
-  const filas = [['Venta', 'Fecha', 'Hora', 'Pago', 'Cliente', 'Producto', 'Cantidad', 'Precio', 'Subtotal', 'Costo', 'Anulada']];
+  const filas = [['Venta', 'Fecha', 'Hora', 'Pago', 'Cliente', 'Producto', 'Cantidad', 'Precio', 'Subtotal', 'Costo', 'Anulada', 'Costo estimado']];
   for (const v of vs) for (const it of v.items) {
-    filas.push([v.id, diaLocal(v.fecha), hora(v.fecha), PAGO[v.pago || 'efectivo'], v.clienteNombre || '', it.nombre, it.cant, it.precio.toFixed(2), (it.precio * it.cant).toFixed(2), ((it.costo || 0) * it.cant).toFixed(2), v.anulada ? 'sí' : '']);
+    filas.push([v.id, diaLocal(v.fecha), hora(v.fecha), PAGO[v.pago || 'efectivo'], v.clienteNombre || '', it.nombre, it.cant, it.precio.toFixed(2), (it.precio * it.cant).toFixed(2), ((it.costo || 0) * it.cant).toFixed(2), v.anulada ? 'sí' : '', it.costoEstimado ? 'sí' : '']);
   }
   descargar(`ventas-${hoyLocal()}.csv`, csv(filas), 'text/csv');
 }
@@ -1365,9 +1453,15 @@ function eventos() {
   alActivar('#r-ventas [data-venta]', (el) => abrirVenta(+el.dataset.venta));
 
   $('#form-producto').addEventListener('submit', (e) => guardarFormulario(e, false));
-  $('#form-producto').costo.addEventListener('input', sugerirPrecio);
-  $('#form-producto').categoria.addEventListener('change', sugerirPrecio);
-  $('#form-producto').precio.addEventListener('input', () => { precioTocado = true; $('#ficha-precio-nota').textContent = ''; });
+  const fp = $('#form-producto');
+  fp.costo.addEventListener('input', () => { costoTocado = true; recalcular(); });
+  fp.precio.addEventListener('input', () => { precioTocado = true; recalcular(); });
+  fp.nombre.addEventListener('input', recalcular);
+  fp.categoria.addEventListener('input', recalcular);
+  fp.unidad.forEach((r) => r.addEventListener('change', recalcular));
+  for (const c of [fp.costo, fp.precio]) c.addEventListener('focus', () => c.select()); // al tocar, se reemplaza lo sugerido
+  $('#usar-precio').addEventListener('click', (e) => { fp.precio.value = num(e.currentTarget.value).toFixed(2); precioTocado = true; recalcular(); });
+  $('#foto-archivo').addEventListener('change', (e) => { const a = e.target.files[0]; if (a) cambiarFoto(a); e.target.value = ''; });
   $('#ficha').addEventListener('cancel', (e) => { e.preventDefault(); cancelarFicha(); });
   $('#video').addEventListener('click', enfocar);
   $('#escaneados').addEventListener('click', (e) => { const b = e.target.closest('[data-deshacer]'); if (b) deshacerRecepcion(b.dataset.deshacer); });
